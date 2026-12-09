@@ -39,7 +39,9 @@ const baseName = path => (path ?? "").replace(/\\/g, "/").split("/").filter(Bool
 const text = (value, size = 12, color = null) => div().text_size(size).when(Boolean(color), e => e.text_color(color)).child(String(value));
 const live = () => terminals().filter(t => t.state === "live" && (t.reported || t.program?.agent || t.status));
 const label = (t, key) => t.labels?.[`herdr.${key}`] ?? null;
-const chatTitle = t => agents().find(a => a.address === t.address)?.title || t.title || t.name || t.address;
+const NICK = "grove.nicks";
+const LAYOUTS = "grove.layouts";
+const chatTitle = t => (shared(NICK) ?? {})[t.address] || agents().find(a => a.address === t.address)?.title || t.title || t.name || t.address;
 const chatState = t => typeof t.status === "string" ? t.status : t.status?.state ?? "idle";
 // Split view: a window overlay whose layout tree holds the chosen live terminals in many arrangements.
 const PRESETS = [["cols", "Columns"], ["rows", "Rows"], ["grid", "Grid"], ["grid3", "Grid 3-wide"], ["grid2", "Grid 2-wide"], ["main-left", "Main left"], ["main-top", "Main top"], ["center", "Main center"]];
@@ -88,6 +90,8 @@ function pullChat(address) {
   if (!address) return;
   const sel = shared(SEL) ?? [];
   if (shared(SAVED) && sel.length) { openSplit(sel.includes(address) ? sel : [...sel, address], shared(PRESET) ?? "cols"); return; }   // re-apply: the saved flag can outlive a reinstall
+  // Preferred: a real pane beside the one you are in. Real panes drag, swap, resize and zoom natively.
+  try { run("terminal.keep", { terminal: address, place: "right" }); return; } catch {}
   const here = focused()?.terminal;
   if (here && here !== address) openSplit([here, address], "cols");
   else run("agent.focus", { terminal: address });
@@ -117,7 +121,7 @@ const stateColor = s => s === "working" ? GREEN : s === "blocked" || s === "erro
 export default class Grove extends View {
   init(_props, cx) {
     this.data = shared(DATA) ?? { accounts: [], projects: [], reservePercent: 20 };
-    this.width = props()?.view === "dashboard" ? 900 : 320;
+    this.width = ["dashboard", "stats"].includes(props()?.view) ? 900 : 320;
     this.refreshing = false;
     this.snapshotBusy = false;
     this.done = false;
@@ -130,7 +134,22 @@ export default class Grove extends View {
       this.search = InputState.new({ placeholder: "Search by name or number" });
       this.search.on("change", (_e, cx) => cx.notify());
     }
+    const view0 = props()?.view;
+    if (view0 === "nickname") {
+      this.nick = InputState.new({ value: props().current ?? "", placeholder: "Nickname for this chat" });
+      this.nick.on("change", (_e, cx) => cx.notify()); this.nick.focus();
+    }
+    if (view0 === "layouts") {
+      this.layoutName = InputState.new({ placeholder: "Name this arrangement" });
+      this.layoutName.on("change", (_e, cx) => cx.notify());
+    }
+    if (view0 === "chat-browser") {
+      this.chatQuery = InputState.new({ placeholder: "Search saved chats by title or folder" });
+      this.chatQuery.on("change", (_e, cx) => this.searchChats(cx)); this.chatQuery.focus();
+      this.chatResults = []; this.searchChats(cx);
+    }
     this.handle = cx.focus_handle();
+    if (["nickname", "layouts", "chat-browser"].includes(view0)) return;
     // One-time state flip; the native transitions do the animating (no polling).
     if (!checking()) cx.timer.after(16, cx => { this.entered = true; cx.notify(); });
     if (props()?.view === "edit") {
@@ -148,6 +167,7 @@ export default class Grove extends View {
     cx.timer.every(400, cx => {
       const key = [shared(PET), shared(FACE), shared(CLICK), shared(SIZE), shared(PRESET), JSON.stringify(shared(CHATPETS)), JSON.stringify(shared(SEL)), shared(SAVED) ? 1 : 0].join("|");
       if (key !== this.petKey) { this.petKey = key; cx.notify(); }
+      if ((props()?.view ?? "sidebar") === "sidebar") this.watchUsage();
     });
     if (["split-bar", "split-picker", "layout-bar"].includes(props()?.view)) { this.sel = []; this.preset = "grid"; return; }
     if (checking()) return;
@@ -178,6 +198,8 @@ export default class Grove extends View {
           const p = this.data.projects.find(p => p.id === "herdr-workspace") ?? this.data.projects[0];
           if (p) openOverlay({ mod: "grove", kind: "dialog", width: 640, height: 470, props: { view: "project-pet", project: p } });
         } else if (/^pull:/.test(name)) pullChat(name.split(":")[1]);
+        else if (/^main:/.test(name)) { const a = name.split(":")[1], s = shared(SEL) ?? []; openSplit([a, ...s.filter(x => x !== a)], shared(PRESET) ?? "main-left"); }
+        else if (/^move:/.test(name)) { const [, a, d] = name.split(":"), s = [...(shared(SEL) ?? [])], i = s.indexOf(a), j = i + Number(d); if (i >= 0 && j >= 0 && j < s.length) { [s[i], s[j]] = [s[j], s[i]]; openSplit(s, shared(PRESET) ?? "grid"); } }
         else if (name === "split") this.openPicker();
         else if (name === "split-exit") closeSplit();
         else if (/^split-all/.test(name)) openSplit(live().map(x => x.address), name.split(":")[1] ?? "grid");
@@ -195,7 +217,13 @@ export default class Grove extends View {
           if (this.species().some(x => x.id === pose)) setShared(PET, pose);
           else if (pose === "happy") this.wave(cx);
           else if (["idle", "working", "attention", "sleep", "auto"].includes(pose)) this.override = pose === "auto" ? null : pose;
-        } else if (name === "tracker") run("tab.new", { name: "Project tracker", mod: "grove", props: { view: "dashboard" } });
+        } else if (name === "stats") this.openStats();
+        else if (name === "chats") this.openChats();
+        else if (name === "worktree") { const p = this.data.projects.find(p => /dashboard/i.test(p.name)) ?? this.data.projects[0]; openOverlay({ mod: "worktree", kind: "dialog", width: 520, height: 400, props: { folder: p.path } }); }
+        else if (name === "layouts") this.openLayouts();
+        else if (/^nick:/.test(name)) { const [, a, ...n] = name.split(":"); setShared(NICK, { ...(shared(NICK) ?? {}), [a]: n.join(":") }); cx.notify(); }
+        else if (/^save-layout:/.test(name)) { const sel = shared(SEL) ?? [], chats = live(); setShared(LAYOUTS, [...(shared(LAYOUTS) ?? []).filter(l => l.name !== name.slice(12)), { name: name.slice(12), preset: shared(PRESET) ?? "grid", chats: sel.map(a => ({ address: a, title: chatTitle(chats.find(c => c.address === a) ?? { address: a }) })) }]); }
+        else if (name === "tracker") run("tab.new", { name: "Project tracker", mod: "grove", props: { view: "dashboard" } });
         cx.notify();
       }
     });
@@ -300,6 +328,172 @@ export default class Grove extends View {
     openOverlay({ mod: "grove", kind: "popup", at, width, height, props: { view: "menu", menu: view, ...values } });
   }
 
+  watchUsage() {
+    const reserve = this.data.reservePercent ?? 20;
+    this.prevLeft ??= {};
+    for (const a of this.data.accounts ?? []) {
+      if (typeof a.remaining !== "number") continue;
+      const before = this.prevLeft[a.id];
+      for (const level of [reserve + 5, reserve]) {
+        if (before !== undefined && before > level && a.remaining <= level)
+          notify({ title: `${a.name} is at ${Math.round(a.remaining)}% left`, level: "warning", body: level === reserve ? "Below your reserve, so new work routes to another account." : "Getting close to your reserve." });
+      }
+      this.prevLeft[a.id] = a.remaining;
+    }
+  }
+
+  openChats() { openOverlay({ mod: "grove", kind: "dialog", width: 700, height: 580, props: { view: "chat-browser" } }); }
+  openLayouts() { openOverlay({ mod: "grove", kind: "dialog", width: 500, height: 440, props: { view: "layouts" } }); }
+
+  searchChats(cx) {
+    const seq = this.chatSeq = (this.chatSeq ?? 0) + 1;
+    this.chatBusy = true; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const rows = await this.api(["chats", (this.chatQuery.value() ?? "").trim(), "--limit", "40"]);
+        if (seq === this.chatSeq) { this.chatResults = rows; this.chatErr = ""; }
+      } catch (e) { if (seq === this.chatSeq) this.chatErr = String(e.message); }
+      if (seq === this.chatSeq) this.chatBusy = false;
+      cx.notify();
+    });
+  }
+
+  chatBrowser(cx) {
+    const t = theme();
+    const open = r => (_e, cx) => {
+      if (this.opening) return;
+      this.opening = r.id; this.chatErr = ""; cx.notify();
+      cx.spawn(async cx => {
+        try { const res = await this.api(["resume", r.id]); closeOverlay(props().overlay); pullChat(res.terminal); }
+        catch (e) { this.chatErr = String(e.message); }
+        this.opening = null; cx.notify();
+      });
+    };
+    const folder = c => (c ?? "").split(/[\\/]/).filter(Boolean).pop() ?? "";
+    const acct = id => this.data.accounts.find(a => a.id === id)?.name ?? id;
+    const rows = (this.chatResults ?? []).map(r => v_flex().id(`found-${r.id}`).px(10).py(8).gap(3).rounded(7).cursor_pointer()
+      .hover(s => s.bg(t.raised)).on_click(open(r))
+      .child(h_flex().gap(8).items_baseline().child(text(r.title, 12.5).font_semibold().flex_1().truncate())
+        .child(text(this.opening === r.id ? "Opening…" : r.updated.slice(0, 10), 10.5, this.opening === r.id ? GREEN : t.dim).flex_none()))
+      .child(text(`${acct(r.account)} · ${folder(r.cwd) || "no folder recorded"}`, 10.5, t.dim).truncate()));
+    return v_flex().size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center().child(text("Saved chats", 16).font_semibold().flex_1())
+        .child(this.button("chats-close", "Close", () => closeOverlay(props().overlay))))
+      .child(Input.new(this.chatQuery).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+      .child(text(this.chatErr || (this.chatBusy ? "Searching…" : "Click a chat to resume it in a pane on the right. A chat open in the Codex app must be closed there first."), 11, this.chatErr ? AMBER : t.dim))
+      .child(v_flex().id("chat-found-list").flex_1().min_h(0).overflow_y_scrollbar().gap(2).children(rows.length ? rows : [text(this.chatBusy ? "" : "No saved chats match.", 12, t.dim).p(10)]));
+  }
+
+  nicknameView() {
+    const t = theme();
+    const a = props().address;
+    const save = value => { const next = { ...(shared(NICK) ?? {}) }; if (value) next[a] = value; else delete next[a]; setShared(NICK, next); closeOverlay(props().overlay); };
+    return v_flex().size_full().p(20).gap(12).bg(t.popover).text_color(t.foreground)
+      .child(text("Rename chat", 16).font_semibold())
+      .child(Input.new(this.nick).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+      .child(text("Only changes the name shown in Grove. Leave empty to use the chat's own title.", 11, t.dim))
+      .child(h_flex().gap(8).justify_end().child(this.button("nick-cancel", "Cancel", () => closeOverlay(props().overlay)))
+        .child(this.button("nick-save", "Save", () => save((this.nick.value() ?? "").trim()), true)));
+  }
+
+  layoutsView(cx) {
+    const t = theme();
+    const saved = shared(LAYOUTS) ?? [];
+    const on = Boolean(shared(SAVED)) && (shared(SEL) ?? []).length > 0;
+    const save = () => {
+      const name = (this.layoutName.value() ?? "").trim(), sel = shared(SEL) ?? [], chats = live();
+      if (!name || !sel.length) return;
+      setShared(LAYOUTS, [...saved.filter(l => l.name !== name), { name, preset: shared(PRESET) ?? "grid", chats: sel.map(a => ({ address: a, title: chatTitle(chats.find(c => c.address === a) ?? { address: a }) })) }]);
+      cx.notify();
+    };
+    const restore = l => () => {
+      const chats = live();
+      const list = l.chats.map(c => (chats.find(x => x.address === c.address) ?? chats.find(x => chatTitle(x) === c.title))?.address).filter(Boolean);
+      closeOverlay(props().overlay);
+      if (list.length) openSplit([...new Set(list)], l.preset);
+    };
+    const rows = saved.map(l => h_flex().id(`layout-${l.name}`).gap(8).items_center().px(10).py(8).rounded(7).cursor_pointer().hover(s => s.bg(t.raised)).on_click(restore(l))
+      .child(v_flex().flex_1().min_w(0).gap(2).child(text(l.name, 12.5).font_semibold().truncate())
+        .child(text(`${l.chats.length} chat${l.chats.length === 1 ? "" : "s"} · ${(PRESETS.find(p => p[0] === l.preset) ?? [l.preset, l.preset])[1]}`, 10.5, t.dim)))
+      .child(div().id(`layout-del-${l.name}`).px(6).text_size(14).text_color(t.dim).hover(s => s.text_color(AMBER)).cursor_pointer().tooltip("Delete")
+        .on_click((_e, cx) => { setShared(LAYOUTS, saved.filter(x => x !== l)); cx.notify(); }).child("×")));
+    return v_flex().size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center().child(text("Saved layouts", 16).font_semibold().flex_1()).child(this.button("layouts-close", "Close", () => closeOverlay(props().overlay))))
+      .child(text(on ? "Saves the chats and arrangement currently on screen." : "Open a split view first, then save it here.", 11, t.dim))
+      .child(h_flex().gap(8).child(Input.new(this.layoutName).h(34).px(10).flex_1().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+        .child(this.button("layouts-save", "Save current", () => save(), true)))
+      .child(v_flex().id("layouts-list").flex_1().min_h(0).overflow_y_scrollbar().gap(2).children(rows.length ? rows : [text("Nothing saved yet.", 12, t.dim).p(10)]));
+  }
+
+  openStats() {
+    const open = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Statistics");
+    if (open) run("tab.select", { id: open.id });
+    else run("tab.new", { name: "Statistics", mod: "grove", props: { view: "stats" } });
+  }
+
+  loadStats(cx) {
+    this.statsLoading = true; this.statsError = "";
+    cx.spawn(async cx => {
+      try { this.stats = await this.api(["stats"]); } catch (e) { this.statsError = String(e.message); }
+      this.statsLoading = false; cx.notify();
+    });
+  }
+
+  statsView(cx) {
+    const t = theme();
+    if (!this.stats && !this.statsLoading && !this.statsError) this.loadStats(cx);
+    const d = this.stats;
+    const fmt = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+    const tile = (title, value, note) => v_flex().flex_1().gap(4).p(14).rounded(10).bg(t.surface).border_1().border_color(t.border)
+      .child(text(title, 11, t.dim)).child(text(value, 24).font_semibold()).child(text(note ?? "", 10.5, t.dim));
+    const head = v_flex().gap(4).child(text("Statistics", 25).font_semibold())
+      .child(text("Last 30 days of Codex and Claude work, read from your own session history. Tokens are new input plus output (cache reads excluded).", 12, t.dim));
+    if (!d) return v_flex().size_full().p(24).gap(18).bg(t.background).text_color(t.foreground).child(head)
+      .child(text(this.statsError || "Reading session history… the first run takes about a minute, then it is cached.", 12, this.statsError ? AMBER : t.dim));
+    const perDay = d.days.map((_, i) => d.accounts.reduce((n, a) => n + a.daily[i], 0));
+    const total = perDay.reduce((n, x) => n + x, 0), max = Math.max(1, ...perDay);
+    const best = perDay.indexOf(Math.max(...perDay));
+    const CHART = 150, WEEK = 70;
+    const bars = d.days.map((day, i) => v_flex().id(`stat-day-${i}`).flex_1().h(CHART).justify_end()
+      .tooltip(`${day}: ${fmt(perDay[i])} tokens` + d.accounts.filter(a => a.daily[i]).map(a => ` · ${a.name} ${fmt(a.daily[i])}`).join(""))
+      .children(d.accounts.map(a => div().w_full().h(Math.max(a.daily[i] ? 1 : 0, a.daily[i] / max * CHART)).bg(ACCOUNT_COLOR[a.id] ?? GREEN))));
+    const labels = h_flex().gap(0).children(d.days.map((day, i) => div().flex_1().text_size(9).text_color(t.dim).child(i % 5 === 0 ? day.slice(5) : "")));
+    const legend = h_flex().gap(14).children(d.accounts.map(a => h_flex().gap(6).items_center()
+      .child(div().size(9).rounded(2).bg(ACCOUNT_COLOR[a.id] ?? GREEN)).child(text(`${a.name} · ${fmt(a.daily.reduce((n, x) => n + x, 0))}`, 11, t.muted))));
+    const topMax = Math.max(1, ...d.projects.map(p => p.tokens));
+    const rows = d.projects.map(p => h_flex().gap(10).items_center()
+      .child(text(p.name, 12).w(250).truncate())
+      .child(div().flex_1().h(10).rounded(5).bg(t.input).child(div().h(10).rounded(5).bg(GREEN).w(`${Math.max(2, p.tokens / topMax * 100)}%`)))
+      .child(text(fmt(p.tokens), 11.5, t.muted).w(56))
+      .child(text(`${p.sessions} chat${p.sessions === 1 ? "" : "s"}`, 11, t.dim).w(64)));
+    const share = total ? Math.round(d.automated.tokens / Math.max(1, d.yours.tokens + d.automated.tokens) * 100) : 0;
+    return v_flex().size_full().min_h(0).p(24).gap(18).bg(t.background).text_color(t.foreground)
+      .child(h_flex().items_center().child(div().flex_1().child(head))
+        .child(this.button("stats-refresh", this.statsLoading ? "Reading…" : "Refresh", (_e, cx) => { if (!this.statsLoading) this.loadStats(cx); })))
+      .child(v_flex().id("grove-stats-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(20)
+        .child(h_flex().gap(12)
+          .child(tile("Tokens", fmt(total), "all accounts"))
+          .child(tile("Chats", String(d.yours.sessions + d.automated.sessions), `${d.automated.sessions} automated`))
+          .child(tile("Working time", `${((d.workMinutes ?? []).reduce((n, x) => n + x, 0) / 60).toFixed(1)} h`, "agents running turns"))
+          .child(tile("Busiest day", fmt(perDay[best]), d.days[best]?.slice(5) ?? ""))
+          .child(tile("Automated share", `${share}%`, "of tokens (reviews, notes)")))
+        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .child(h_flex().items_center().child(text("Tokens per day", 13).font_semibold().flex_1()).child(legend))
+          .child(h_flex().gap(3).items_end().h(CHART).children(bars)).child(labels))
+        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .child(h_flex().items_center().child(text("Weekly limit used (peak each day)", 13).font_semibold().flex_1())
+            .child(h_flex().gap(14).children((d.weekly ?? []).map(a => h_flex().gap(6).items_center().child(div().size(9).rounded(2).bg(ACCOUNT_COLOR[a.id] ?? GREEN)).child(text(a.name, 11, t.muted))))))
+          .child(h_flex().gap(3).items_end().h(WEEK).children(d.days.map((day, i) => h_flex().id(`stat-week-${i}`).flex_1().h(WEEK).items_end().gap(1).tooltip(`${day}: ` + (d.weekly ?? []).filter(a => a.values[i] != null).map(a => `${a.name} ${Math.round(a.values[i])}%`).join(" · "))
+            .children((d.weekly ?? []).map(a => div().flex_1().h(a.values[i] == null ? 0 : Math.max(1, a.values[i] / 100 * WEEK)).bg(ACCOUNT_COLOR[a.id] ?? GREEN).opacity(0.85)))))))
+        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .child(text("Where the tokens went", 13).font_semibold()).children(rows.length ? rows : [text("No activity in this period.", 12, t.dim)]))
+        .child(v_flex().gap(8).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .child(text("Biggest chats", 13).font_semibold())
+          .children((d.chats ?? []).map(c => h_flex().gap(10).items_center()
+            .child(text(c.title, 12).flex_1().truncate()).child(text(c.project, 11, t.dim).w(190).truncate())
+            .child(text(`${c.minutes} min`, 11, t.dim).w(60)).child(text(fmt(c.tokens), 11.5, t.muted).w(56))))));
+  }
+
   openTracker() {
     const open = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Project tracker");
     if (open) run("tab.select", { id: open.id });
@@ -393,6 +587,8 @@ export default class Grove extends View {
         .child(div().id(`project-chats-${p.id}`).text_size(10.5).text_color(t.dim).cursor_pointer()
           .on_click((_e, cx) => this.menu("project-chats", { project: p.id }, 380, 350, cx)).child(`${chats.length} linked chat${chats.length === 1 ? "" : "s"}  ▾`))
         .child(h_flex().gap(6)
+          .child(div().id(`task-${p.id}`).text_size(10.5).cursor_pointer().text_color(t.muted).tooltip("New git worktree for a task, so work stays isolated").child("New task ⎇")
+            .on_click(() => openOverlay({ mod: "worktree", kind: "dialog", width: 520, height: 400, props: { folder: p.path } })))
           .child(div().id(`files-${p.id}`).text_size(10.5).cursor_pointer().text_color(t.muted).child("Files ↗")
             .on_click((_e, cx) => this.action(cx, ["open", "--project", p.id])))
           .child(div().id(`edit-${p.id}`).text_size(10.5).cursor_pointer().text_color(GREEN).child("Edit")
@@ -514,7 +710,32 @@ export default class Grove extends View {
     const preset = shared(PRESET) ?? "grid";
     const apply = (list, id) => list.length ? openSplit(list, id) : closeSplit();
     const toggle = a => () => apply(sel.includes(a) ? sel.filter(x => x !== a) : [...sel, a], preset);
-    const chips = chats.map(chat => {
+    const reorder = list => openSplit(list, preset);
+    const makeMain = a => () => reorder([a, ...sel.filter(x => x !== a)]);
+    const move = (a, d) => () => {
+      const i = sel.indexOf(a), j = i + d;
+      if (i < 0 || j < 0 || j >= sel.length) return;
+      const next = [...sel]; [next[i], next[j]] = [next[j], next[i]]; reorder(next);
+    };
+    // Chats in the split view, in order, with controls: click the name to make it the main chat.
+    const viewChip = (chat, i) => {
+      const color = ACCOUNT_COLOR[label(chat, "account")] ?? GREEN;
+      const needs = ["blocked", "error"].includes(chatState(chat));
+      const btn = (id, glyph, fn, tip) => div().id(`${id}-${chat.address}`).flex_none().w(18).h(22).flex().items_center().justify_center().rounded(9)
+        .cursor_pointer().text_size(12).text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip(tip).on_click(fn).child(glyph);
+      return h_flex().id(`strip-${chat.address}`).flex_none().h(28).px(4).gap(2).items_center().rounded(14)
+        .border_1().border_color(needs ? AMBER : color).bg(t.selected)
+        .child(i > 0 ? btn("left", "‹", move(chat.address, -1), "Move earlier") : div().w(2))
+        .child(h_flex().id(`strip-main-${chat.address}`).gap(5).items_center().px(3).cursor_pointer()
+          .tooltip(i === 0 ? "Main chat" : "Make this the main chat").on_click(makeMain(chat.address))
+          .child(text(i === 0 ? "★" : String(i + 1), 10.5, i === 0 ? GOLD : t.dim).flex_none())
+          .child(div().size(7).rounded(4).bg(stateColor(chatState(chat))).flex_none())
+          .when(needs, e => e.child(text("needs you", 10, AMBER).font_semibold().flex_none()))
+          .child(text(chatTitle(chat), 11, t.foreground).max_w(150).truncate()))
+        .child(i < sel.length - 1 ? btn("right", "›", move(chat.address, 1), "Move later") : div().w(2))
+        .child(btn("out", "×", toggle(chat.address), "Remove from view"));
+    };
+    const chips = (on ? [...sel.map((a, i) => viewChip(chats.find(c => c.address === a), i))] : []).concat(chats.filter(c => !on || !sel.includes(c.address)).map(chat => {
       const picked = sel.includes(chat.address);
       const color = ACCOUNT_COLOR[label(chat, "account")] ?? GREEN;
       return h_flex().id(`strip-${chat.address}`).flex_none().h(26).px(9).gap(6).items_center().rounded(13).cursor_pointer()
@@ -523,7 +744,7 @@ export default class Grove extends View {
         .child(div().size(7).rounded(4).bg(stateColor(chatState(chat))))
         .when(["blocked", "error"].includes(chatState(chat)), e => e.child(text("needs you", 10, AMBER).font_semibold().flex_none()))
         .child(text(chatTitle(chat), 11, picked ? t.foreground : t.muted).max_w(170).truncate());
-    });
+    }));
     const presets = [["single", "Single"], ["rows", "Stack"], ["cols", "Side"], ["grid", "Grid"], ["main-left", "Main L"], ["main-top", "Main T"], ["center", "Center"]];
     return h_flex().size_full().px(10).gap(8).items_center().bg(t.chrome).text_color(t.foreground)
       .child(h_flex().flex_none().gap(4).children(presets.map(([id, title]) => {
@@ -538,6 +759,7 @@ export default class Grove extends View {
         .bg("#3A2E14").border_1().border_color(AMBER).text_size(11).text_color(AMBER).font_semibold()
         .hover(s => s.opacity(0.85)).on_click(() => this.focusNeedy()).child(`⚑ ${this.needy().length} need${this.needy().length === 1 ? "s" : ""} you`)))
       .child(h_flex().id("strip-chats").flex_1().min_w(0).gap(6).items_center().overflow_x_scroll().children(chips))
+      .child(div().id("strip-layouts").flex_none().text_size(11).text_color(t.muted).cursor_pointer().on_click(() => this.openLayouts()).child("Layouts ▾"))
       .child(div().id("strip-more").flex_none().text_size(11).text_color(t.dim).cursor_pointer().on_click(() => this.openPicker()).child("Order…"));
   }
 
@@ -685,11 +907,14 @@ export default class Grove extends View {
       .when(status === "blocked" || status === "error", e => e.bg("#3A2E14").border_1().border_color(AMBER))
       .child(this.chatPet(chat))
       .child(v_flex().flex_1().min_w(0).gap(3).id(`chat-${chat.address}`).cursor_pointer().on_click(() => this.focusChat(chat))
+        .on_mouse_down("right", () => openOverlay({ mod: "grove", kind: "dialog", width: 420, height: 190, props: { view: "nickname", address: chat.address, current: (shared(NICK) ?? {})[chat.address] ?? "" } }))
         .child(h_flex().gap(6).items_baseline()
           .when(Boolean(sp), e => e.child(text(sp.name, 11.5, ACCOUNT_COLOR[label(chat, "account")] ?? GREEN).font_semibold().flex_none()))
           .child(text(`${sub ? (chat.parent ? "↳ sub-agent · " : "↳ worker · ") : ""}${chatTitle(chat)}`, 11, t.muted).truncate()))
         .child(h_flex().gap(5).child(text(STATE_LABEL[status] ?? status, 10, stateColor(status)).font_semibold().flex_none())
           .child(text(`· ${a?.name ?? "Unassigned"} · ${p?.name ?? "No project"}`, 10, t.dim).truncate())))
+      .child(div().id(`peek-${chat.address}`).cursor_pointer().text_size(10).text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Peek at this terminal without moving panes")
+        .on_click(() => run("terminal.peek", { terminal: chat.address })).child("peek"))
       .when(assignable, e => e.child(div().id(`assign-${chat.address}`).cursor_pointer().text_size(11).text_color(GREEN)
         .on_click((_e, cx) => this.menu("assign", { terminal: chat.address }, 320, 300, cx)).child("Project ▾")));
   }
@@ -711,6 +936,8 @@ export default class Grove extends View {
         .children(active.map(p => this.projectCard(p, true)))
         .child(this.button("open-tracker", "Open project tracker  ↗", () => this.openTracker()))
         .child(this.button("open-split", "Split view of chats  ⊞", () => this.openPicker()))
+        .child(this.button("open-chats", "Find a saved chat  ⌕", () => this.openChats()))
+        .child(this.button("open-stats", "Statistics  ▥", () => this.openStats()))
         .when(Boolean(this.error), e => e.child(text(this.error, 10.5, AMBER))))
       .child(div().pt(4).child(this.activity()))
       .child(this.petClicks(h_flex().id("pet-footer")).h(28).items_center().justify_between()
@@ -786,7 +1013,7 @@ export default class Grove extends View {
     const q = (this.search.value() ?? "").trim().toLowerCase();
     const rows = (this.dex ?? []).filter(r => !q || r.name.toLowerCase().includes(q) || r.number.includes(q) || String(Number(r.number)) === q).slice(0, 60);
     const choose = r => (_e, cx) => {
-      if (r.built) { setShared(PET, r.id); cx.notify(); return; }
+      if (r.built && this.species().some(x => x.id === r.id)) { setShared(PET, r.id); cx.notify(); return; }
       if (this.adding) return;
       this.adding = r.id; this.addError = ""; cx.notify();
       cx.spawn(async cx => {
@@ -885,7 +1112,7 @@ export default class Grove extends View {
   render(cx) {
     this.data = shared(DATA) ?? this.data;
     const view = props()?.view ?? "sidebar";
-    const content = view === "edit" ? this.editor(cx) : view === "menu" ? this.menuView(cx) : view === "pet-library" ? this.petLibrary(cx) : view === "project-pet" ? this.projectPetPicker(cx) : view === "split-bar" ? this.splitBar() : view === "layout-bar" ? this.layoutBar() : view === "split-picker" ? this.splitPicker(cx) : view === "dashboard" ? this.dashboard(cx) : this.sidebar(cx);
+    const content = view === "edit" ? this.editor(cx) : view === "menu" ? this.menuView(cx) : view === "pet-library" ? this.petLibrary(cx) : view === "project-pet" ? this.projectPetPicker(cx) : view === "split-bar" ? this.splitBar() : view === "layout-bar" ? this.layoutBar() : view === "split-picker" ? this.splitPicker(cx) : view === "dashboard" ? this.dashboard(cx) : view === "stats" ? this.statsView(cx) : view === "nickname" ? this.nicknameView() : view === "layouts" ? this.layoutsView(cx) : view === "chat-browser" ? this.chatBrowser(cx) : this.sidebar(cx);
     return content.id(`grove-${view}`).on_size_change((size, cx) => {
       if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); }
     });

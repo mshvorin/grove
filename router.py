@@ -2,6 +2,7 @@
 import argparse
 import concurrent.futures
 import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -318,6 +319,19 @@ def project(project_id):
     return next(p for p in snapshot()["projects"] if p["id"] == project_id)
 
 
+def sync_companions():
+    """Copy the active Pokemon (library.json) and their images into the app. Downloaded-but-unused ones stay out."""
+    lib = ROOT / "mascot" / "library"
+    dest = Path(config()["appHome"]) / "mods" / "grove" / "companions"
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("library.json", "dex.json"):
+        if (lib / name).exists():
+            shutil.copy2(lib / name, dest / name)
+    for sp in read_json(lib / "library.json", {"species": []})["species"]:
+        if (lib / sp["id"]).is_dir():
+            shutil.copytree(lib / sp["id"], dest / sp["id"], dirs_exist_ok=True, ignore=shutil.ignore_patterns("entry.json"))
+
+
 def ensure_species(species_id):
     """Make sure a Pokemon's sprites are built and copied into the app; returns its id."""
     sys.path.insert(0, str(ROOT))
@@ -325,8 +339,8 @@ def ensure_species(species_id):
     lib = ROOT / "mascot" / "library" / "library.json"
     built = {x["id"] for x in read_json(lib, {"species": []})["species"]}
     if species_id not in built:
-        add_pokemon.add(species_id)
-        shutil.copytree(ROOT / "mascot" / "library", Path(config()["appHome"]) / "mods" / "grove" / "companions", dirs_exist_ok=True)
+        add_pokemon.add(species_id)      # downloads if needed, then makes it active
+        sync_companions()
     return species_id
 
 
@@ -603,7 +617,7 @@ def install():
     if (ROOT / "mascot" / "ui").exists():
         shutil.copytree(ROOT / "mascot" / "ui", dest / "ui", dirs_exist_ok=True)
     if (ROOT / "mascot" / "library").exists():
-        shutil.copytree(ROOT / "mascot" / "library", dest / "companions", dirs_exist_ok=True)
+        sync_companions()
     layout_src = ROOT / "layouts" / "grove.json" if (ROOT / "layouts" / "grove.json").exists() else ROOT / "grove.json"
     shutil.copy2(layout_src, app / "layouts" / "grove.json")
     programs_path = app / "programs.json"
@@ -657,6 +671,157 @@ def account_remove(account_id):
     return {"removed": account_id, "note": "Its login folder and sign-in were left untouched."}
 
 
+def _local_day(stamp):
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+
+
+STATS_VERSION = 2
+
+
+def _summarize_session(path, provider):
+    """One transcript -> tokens, working seconds and limit readings per day, plus its folder. Reads only the lines that matter."""
+    daily, work, weekly, fivehour, cwd, first, last_stamp = {}, {}, {}, {}, None, None, None
+    needle = '"token_count"' if provider == "codex" else '"usage"'
+    with open(path, encoding="utf-8", errors="ignore") as handle:
+        for n, line in enumerate(handle):
+            if n == 0 and provider == "codex":
+                try:
+                    cwd = (json.loads(line).get("payload") or {}).get("cwd")
+                except ValueError:
+                    pass
+            if provider == "codex" and '"task_complete"' in line:
+                try:
+                    p = json.loads(line).get("payload") or {}
+                    day = datetime.datetime.fromtimestamp(p["completed_at"]).strftime("%Y-%m-%d")
+                    work[day] = work.get(day, 0) + max(0, p["completed_at"] - p["started_at"])
+                except (ValueError, KeyError, TypeError):
+                    pass
+                continue
+            if needle not in line:
+                if cwd is None and provider == "claude" and '"cwd"' in line:
+                    try:
+                        cwd = json.loads(line).get("cwd")
+                    except ValueError:
+                        pass
+                continue
+            try:
+                row = json.loads(line)
+                if provider == "codex":
+                    payload = row.get("payload") or {}
+                    use = (payload.get("info") or {}).get("last_token_usage") or {}
+                    tokens = max(0, use.get("input_tokens", 0) - use.get("cached_input_tokens", 0)) + use.get("output_tokens", 0)
+                    day = _local_day(row["timestamp"])
+                    limits = payload.get("rate_limits") or {}
+                    for store, key in ((fivehour, "primary"), (weekly, "secondary")):
+                        pct = (limits.get(key) or {}).get("used_percent")
+                        if isinstance(pct, (int, float)):
+                            store[day] = max(store.get(day, 0), pct)
+                else:
+                    use = (row.get("message") or {}).get("usage") or {}
+                    tokens = use.get("input_tokens", 0) + use.get("cache_creation_input_tokens", 0) + use.get("output_tokens", 0)
+                    cwd = cwd or row.get("cwd")
+                    day = _local_day(row["timestamp"])
+                    stamp = datetime.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+                    if last_stamp is not None and 0 < stamp - last_stamp <= 120:   # no explicit work time: count short gaps between replies
+                        work[day] = work.get(day, 0) + stamp - last_stamp
+                    last_stamp = stamp
+            except (ValueError, KeyError, AttributeError, TypeError):
+                continue
+            first = first or day
+            daily[day] = daily.get(day, 0) + tokens
+    return {"daily": daily, "work": work, "weekly": weekly, "fivehour": fivehour, "cwd": cwd, "first": first, "v": STATS_VERSION}
+
+
+def usage_stats(days=30):
+    """Tokens per day per account, split by project and by automated vs hand-started work. Cached per transcript."""
+    cache_path = DATA / "stats-cache.json"
+    cache = read_json(cache_path, {})
+    cutoff = time.time() - days * 86400
+    today = datetime.date.today()
+    day_list = [(today - datetime.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    totals = {a["id"]: dict.fromkeys(day_list, 0) for a in config()["accounts"]}
+    worked = {a["id"]: dict.fromkeys(day_list, 0.0) for a in config()["accounts"]}
+    weekly = {a["id"]: dict.fromkeys(day_list, None) for a in config()["accounts"]}
+    chats = []
+    projects, kinds = {}, {"yours": [0, 0], "automated": [0, 0]}   # [tokens, sessions]
+    tracked = [(Path(p["path"]).resolve(), p["name"]) for p in snapshot()["projects"]]
+    live_keys = set()
+    for a in config()["accounts"]:
+        if a["provider"] == "codex":
+            root, glob = Path(a["home"]) / "sessions", "*/*/*/rollout-*.jsonl"
+            titles = {}
+            index = Path(a["home"]) / "session_index.jsonl"
+            for line in (index.read_text(encoding="utf-8", errors="ignore").splitlines() if index.exists() else []):
+                try:
+                    row = json.loads(line)
+                    titles[row["id"]] = row["thread_name"]
+                except (ValueError, KeyError):
+                    pass
+        else:
+            root, glob, titles = Path(a["home"]) / "projects", "*/*.jsonl", {}
+        if not root.exists():
+            continue
+        # Several accounts may share one login folder (the default ~/.claude): count each folder once.
+        if any(Path(o["home"]).resolve() == Path(a["home"]).resolve() and o["id"] != a["id"] and o["id"] in live_keys for o in config()["accounts"]):
+            continue
+        live_keys.add(a["id"])
+        for path in root.glob(glob):
+            long = "\\\\?\\" + os.path.abspath(path) if os.name == "nt" else str(path)   # past Windows' 260-character limit
+            try:
+                stat = os.stat(long)
+            except OSError:
+                continue
+            if stat.st_mtime < cutoff:
+                continue
+            key = f"{a['id']}|{path}"
+            hit = cache.get(key)
+            if not hit or hit["mtime"] != stat.st_mtime or hit["size"] != stat.st_size or hit.get("v") != STATS_VERSION:
+                try:
+                    hit = {"mtime": stat.st_mtime, "size": stat.st_size, **_summarize_session(long, a["provider"])}
+                except OSError:
+                    continue
+                cache[key] = hit
+            sid = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27})", path.name)
+            automated = bool(sid and titles.get(sid.group(1), "").startswith(("Guardian review", "Daily Note")))
+            session_tokens, session_work = 0, 0.0
+            for day, tokens in hit["daily"].items():
+                if day in totals[a["id"]]:
+                    totals[a["id"]][day] += tokens
+                    session_tokens += tokens
+            for day, secs in hit["work"].items():
+                if day in worked[a["id"]]:
+                    worked[a["id"]][day] += secs
+                    session_work += secs
+            for day, pct in hit["weekly"].items():
+                if day in weekly[a["id"]]:
+                    weekly[a["id"]][day] = max(weekly[a["id"]][day] or 0, pct)
+            if session_tokens or hit["first"] in day_list:
+                kind = kinds["automated" if automated else "yours"]
+                kind[0] += session_tokens
+                kind[1] += 1
+                cwd = hit.get("cwd")
+                name = next((n for p, n in tracked if cwd and Path(cwd).resolve().is_relative_to(p)), None) or (Path(cwd).name if cwd else "Unknown")
+                row = projects.setdefault(name, [0, 0, 0.0])
+                row[0] += session_tokens
+                row[1] += 1
+                row[2] += session_work
+                if session_tokens:
+                    chats.append({"title": titles.get(sid.group(1)) if sid and titles.get(sid.group(1)) else name, "project": name, "account": a["name"],
+                                  "tokens": session_tokens, "minutes": round(session_work / 60), "automated": automated})
+    save_json(cache_path, cache)
+    return {"days": day_list,
+            "accounts": [{"id": a["id"], "name": a["name"], "provider": a["provider"], "daily": [totals[a["id"]][d] for d in day_list]}
+                         for a in config()["accounts"] if a["id"] in live_keys],
+            "workMinutes": [round(sum(worked[i][d] for i in worked) / 60) for d in day_list],
+            "weekly": [{"id": a["id"], "name": a["name"], "values": [weekly[a["id"]][d] for d in day_list]}
+                       for a in config()["accounts"] if a["id"] in live_keys and any(v is not None for v in weekly[a["id"]].values())],
+            "chats": sorted([c for c in chats if not c["automated"]], key=lambda c: -c["tokens"])[:8],
+            "projects": [{"name": n, "tokens": v[0], "sessions": v[1], "minutes": round(v[2] / 60)} for n, v in sorted(projects.items(), key=lambda x: -x[1][0])[:8]],
+            "yours": {"tokens": kinds["yours"][0], "sessions": kinds["yours"][1]},
+            "automated": {"tokens": kinds["automated"][0], "sessions": kinds["automated"][1]},
+            "updated": time.time()}
+
+
 def codex_sessions(query=""):
     """Saved Codex chats across every Codex account, newest first. A query must match every word in the title or folder."""
     found = {}
@@ -676,16 +841,24 @@ def codex_sessions(query=""):
                 found[row["id"]] = {"id": row["id"], "title": row["thread_name"], "updated": row["updated_at"], "account": a["id"], "home": a["home"]}
     words = query.lower().split()
     rows = sorted(found.values(), key=lambda r: r["updated"], reverse=True)
-    for r in rows:
-        files = list((Path(r["home"]) / "sessions").glob(f"*/*/*/*{r['id']}*.jsonl"))
-        r["cwd"] = None
-        if files:
-            try:
-                first = json.loads(files[0].open(encoding="utf-8").readline())
-                r["cwd"] = (first.get("payload") or first).get("cwd")
-            except (ValueError, OSError):
-                pass
+    folders_path = DATA / "chat-folders.json"
+    folders = read_json(folders_path, {})
+    dirty = False
     hit = lambda r: all(w in f"{r['title']} {r['cwd'] or ''}".lower() for w in words)
+    for r in rows:
+        if r["id"] not in folders:
+            files = list((Path(r["home"]) / "sessions").glob(f"*/*/*/*{r['id']}*.jsonl"))
+            folders[r["id"]] = None
+            if files:
+                try:
+                    first = json.loads(files[0].open(encoding="utf-8").readline())
+                    folders[r["id"]] = (first.get("payload") or first).get("cwd")
+                except (ValueError, OSError):
+                    pass
+            dirty = True
+        r["cwd"] = folders[r["id"]]
+    if dirty:
+        save_json(folders_path, folders)
     # Automated runs (guardian reviews, daily notes) are not chats you would ask for by name.
     automated = lambda r: r["title"].startswith(("Guardian review", "Daily Note")) and not any(w in ("guardian", "daily") for w in words)
     return [r for r in rows if hit(r) and not automated(r)]
@@ -764,7 +937,7 @@ def setup():
         except Exception as exc:  # offline or rate-limited: the picker can download later
             print(f"Could not fetch {name} now ({exc}); use the Pokemon picker's More tab later.")
     add_pokemon.fetch_ui()
-    shutil.copytree(ROOT / "mascot" / "library", Path(config()["appHome"]) / "mods" / "grove" / "companions", dirs_exist_ok=True)
+    sync_companions()
     print("Done. Open Herdr and switch to the Grove layout. Sign each account in with its Connect button.")
 
 
@@ -799,12 +972,14 @@ def main():
     p.add_argument("--home")
     p = sub.add_parser("chats", help="search saved Codex chats")
     p.add_argument("query", nargs="?", default="")
+    p.add_argument("--limit", type=int, default=25)
     p = sub.add_parser("resume", help="bring a saved Codex chat back as a live Herdr terminal")
     p.add_argument("query")
     p.add_argument("--account")
     p = sub.add_parser("resume-run")
     p.add_argument("session")
     p.add_argument("--account", required=True)
+    sub.add_parser("stats")
     sub.add_parser("pet-dex")
     p = sub.add_parser("pet-add", help="download and build one Pokemon's original sprites into the companion library")
     p.add_argument("query")
@@ -849,21 +1024,23 @@ def main():
         else:
             result = account_remove(args.id)
     elif args.command == "chats":
-        result = [{k: r[k] for k in ("id", "title", "updated", "account", "cwd")} for r in codex_sessions(args.query)[:25]]
+        result = [{k: r[k] for k in ("id", "title", "updated", "account", "cwd")} for r in codex_sessions(args.query)[:args.limit]]
     elif args.command == "resume":
         result = resume_chat(args.query, args.account)
     elif args.command == "resume-run":
         sys.exit(resume_run(args.session, args.account))
+    elif args.command == "stats":
+        result = usage_stats()
     elif args.command == "pet-dex":
         sys.path.insert(0, str(ROOT))
         import add_pokemon
-        built = {x["id"] for x in read_json(ROOT / "mascot" / "library" / "library.json", {"species": []})["species"]}
+        built = add_pokemon.downloaded()
         result = [{**r, "built": r["id"] in built} for r in add_pokemon.dex()]
     elif args.command == "pet-add":
         sys.path.insert(0, str(ROOT))
         import add_pokemon
         result = add_pokemon.add(args.query)
-        shutil.copytree(ROOT / "mascot" / "library", Path(config()["appHome"]) / "mods" / "grove" / "companions", dirs_exist_ok=True)
+        sync_companions()
     elif args.command == "open":
         os.startfile(project(args.project)["path"])
         result = {"opened": args.project}

@@ -15,14 +15,36 @@
       "words": "projects accounts usage agents"
     },
     {
+      "title": "Grove: statistics",
+      "command": "tab.new",
+      "args": {
+        "name": "Statistics",
+        "mod": "grove",
+        "props": {
+          "view": "stats"
+        }
+      },
+      "words": "statistics usage tokens charts history"
+    },
+    {
       "title": "Grove: jump to the chat that needs me",
       "command": "grove.needs-me",
       "words": "blocked approve waiting go-ahead needs me"
     },
     {
-      "title": "Grove: choose my Pok\u00e9mon",
+      "title": "Grove: choose my Pokémon",
       "command": "grove.pet-menu",
       "words": "pokemon companion pet treecko"
+    },
+    {
+      "title": "Grove: find a saved chat",
+      "command": "grove.chats",
+      "words": "resume open chat history codex search"
+    },
+    {
+      "title": "Grove: saved layouts",
+      "command": "grove.layouts",
+      "words": "split arrangement restore save layout"
     }
   ]
 }
