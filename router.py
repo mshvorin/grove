@@ -318,6 +318,34 @@ def project(project_id):
     return next(p for p in snapshot()["projects"] if p["id"] == project_id)
 
 
+def ensure_species(species_id):
+    """Make sure a Pokemon's sprites are built and copied into the app; returns its id."""
+    sys.path.insert(0, str(ROOT))
+    import add_pokemon
+    lib = ROOT / "mascot" / "library" / "library.json"
+    built = {x["id"] for x in read_json(lib, {"species": []})["species"]}
+    if species_id not in built:
+        add_pokemon.add(species_id)
+        shutil.copytree(ROOT / "mascot" / "library", Path(config()["appHome"]) / "mods" / "grove" / "companions", dirs_exist_ok=True)
+    return species_id
+
+
+def resolve_pokemon(value):
+    """'random' picks any Pokemon from the whole dex (downloading it); falls back to one already built if offline."""
+    if value in (None, ""):
+        return ""
+    if value != "random":
+        return ensure_species(value)
+    import random
+    sys.path.insert(0, str(ROOT))
+    import add_pokemon
+    try:
+        return ensure_species(random.choice(add_pokemon.dex())["id"])
+    except Exception:
+        built = read_json(ROOT / "mascot" / "library" / "library.json", {"species": []})["species"]
+        return random.choice(built)["id"] if built else ""
+
+
 def project_edit(args):
     path = Path(args.path).expanduser().resolve() if args.path else None
     if path and not path.is_dir():
@@ -334,8 +362,12 @@ def project_edit(args):
             if existing:
                 return existing
             p = {"id": uuid.uuid4().hex[:12], "name": args.name or path.name,
-                 "path": str(path), "status": "active", "notes": "", "links": []}
+                 "path": str(path), "status": "active", "notes": "", "links": [],
+                 "pokemon": resolve_pokemon(args.pokemon or "random")}
+            args.pokemon = None
             state["projects"].append(p)
+        if args.pokemon not in (None, ""):
+            args.pokemon = resolve_pokemon(args.pokemon)
         for k in ("name", "status", "notes", "pokemon"):
             val = getattr(args, k, None)
             if val is not None:

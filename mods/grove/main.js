@@ -126,7 +126,7 @@ export default class Grove extends View {
     this.happy = false;
     this.override = null;
     this.variant = 0;
-    if (props()?.view === "pet-library") {
+    if (props()?.view === "pet-library" || props()?.view === "project-pet") {
       this.search = InputState.new({ placeholder: "Search by name or number" });
       this.search.on("change", (_e, cx) => cx.notify());
     }
@@ -408,21 +408,34 @@ export default class Grove extends View {
   projectPetPicker(cx) {
     const t = theme();
     const p = props().project;
-    const pick = id => (_e, cx) => this.action(cx, ["project", "--id", p.id, "--pokemon", id], () => closeOverlay(props().overlay));
-    const portraitOf = x => (x.portraits ?? []).find(f => f.name === "Normal") ?? (x.portraits ?? [])[0];
-    const cards = this.species().map(x => {
-      const on = x.id === p.pokemon, pf = portraitOf(x);
-      return v_flex().id(`proj-pet-${x.id}`).w(104).flex_none().items_center().gap(4).py(8).rounded(10).cursor_pointer()
-        .bg(on ? t.selected : t.surface).border_2().border_color(on ? t.accent : t.border).hover(s => s.bg(t.raised)).on_click(pick(x.id))
-        .child(pf ? image(pf.file).w(64).h(64) : div().w(64).h(64))
-        .child(text(x.name, 12, on ? t.foreground : t.muted).font_semibold());
-    });
-    return v_flex().size_full().p(18).gap(12).bg(t.popover).text_color(t.foreground)
-      .child(h_flex().items_center().child(text(`Pokémon for ${p.name}`, 15).font_semibold().flex_1())
+    if (!this.dex && !this.dexLoading) {
+      this.dexLoading = true;
+      cx.spawn(async cx => { try { this.dex = await this.api(["pet-dex"]); } catch (e) { this.addError = String(e.message); } this.dexLoading = false; cx.notify(); });
+    }
+    const pick = (id, label) => (_e, cx) => {
+      if (this.adding) return;
+      this.adding = label ?? id; this.addError = ""; cx.notify();
+      cx.spawn(async cx => {
+        try { await this.api(["project", "--id", p.id, "--pokemon", id]); await this.reloadNow(); closeOverlay(props().overlay); }
+        catch (e) { this.addError = String(e.message); }
+        this.adding = null; cx.notify();
+      });
+    };
+    const q = (this.search.value() ?? "").trim().toLowerCase();
+    const rows = (this.dex ?? []).filter(r => !q || r.name.toLowerCase().includes(q) || r.number.includes(q) || String(Number(r.number)) === q).slice(0, 80);
+    return v_flex().size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center().gap(8).child(text(`Pokémon for ${p.name}`, 15).font_semibold().flex_1())
+        .child(this.button("proj-pet-random", "Random", pick("random", "a random Pokémon")))
         .child(this.button("proj-pet-default", "Use game item", pick("")))
         .child(this.button("proj-pet-close", "Close", () => closeOverlay(props().overlay))))
-      .child(text("Download more from the companion picker's More Pokémon tab (right-click the agents heading).", 11, t.dim))
-      .child(v_flex().id("proj-pet-grid").flex_1().min_h(0).overflow_y_scroll().child(h_flex().flex_wrap().gap(10).children(cards)));
+      .child(Input.new(this.search).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+      .when(Boolean(this.addError), e => e.child(text(this.addError, 11, AMBER)))
+      .child(text(this.adding ? `Getting ${this.adding}… a few seconds if it must be downloaded` : this.dex ? "All Pokémon with Mystery Dungeon sprites. Click one; new ones download on demand." : "Loading the Pokémon list…", 11, t.dim))
+      .child(v_flex().id("proj-pet-list").flex_1().min_h(0).overflow_y_scrollbar().gap(2)
+        .children(rows.map(r => h_flex().id(`pdex-${r.id}`).px(10).py(7).gap(10).items_center().rounded(7).cursor_pointer().text_size(12)
+          .bg(r.id === p.pokemon ? t.selected : "#00000000").hover(s => s.bg(t.raised)).on_click(pick(r.id, r.name))
+          .child(text(r.number, 10.5, t.dim).w(40)).child(div().flex_1().child(r.name))
+          .child(text(r.id === p.pokemon ? "Current" : r.built ? "Ready" : "Download", 10.5, r.built || r.id === p.pokemon ? GREEN : t.muted)))));
   }
 
   species() { return this.data.companionLibrary?.species ?? []; }
