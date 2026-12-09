@@ -45,7 +45,8 @@ const chatState = t => typeof t.status === "string" ? t.status : t.status?.state
 const PRESETS = [["cols", "Columns"], ["rows", "Rows"], ["grid", "Grid"], ["grid3", "Grid 3-wide"], ["grid2", "Grid 2-wide"], ["main-left", "Main left"], ["main-top", "Main top"], ["center", "Main center"]];
 function splitTree(a, preset) {
   const b = (x, w) => ({ type: "block", content: { terminal: x }, ...(w ? { size: { weight: w } } : {}) });
-  const box = (type, children, w) => ({ type, children, ...(w ? { size: { weight: w } } : {}) });
+  // A visible seam between chats: a gap of dark desk with a brighter line down the middle.
+  const box = (type, children, w) => ({ type, children, gap: 8, background: "#060b08", divider: { width: 2, color: "#7fb596", hover: "accent" }, ...(w ? { size: { weight: w } } : {}) });
   const grid = cols => box("column", Array.from({ length: Math.ceil(a.length / cols) }, (_, i) => box("row", a.slice(i * cols, i * cols + cols).map(x => b(x)))));
   if (a.length === 1) return b(a[0]);
   switch (preset) {
@@ -82,6 +83,15 @@ function openSplit(terminals, preset = "grid") {
   try { run("layout.set", { layout: swapMain(saved, { ...splitTree(terminals, preset), id: "split-root" }) }); }
   catch (e) { notify({ title: "Split view", body: String(e.message ?? e), level: "error" }); }
 }
+// Put one more chat on the right of what is on screen (used when a chat is asked for by name).
+function pullChat(address) {
+  if (!address) return;
+  const sel = shared(SEL) ?? [];
+  if (shared(SAVED) && sel.length) { openSplit(sel.includes(address) ? sel : [...sel, address], shared(PRESET) ?? "cols"); return; }   // re-apply: the saved flag can outlive a reinstall
+  const here = focused()?.terminal;
+  if (here && here !== address) openSplit([here, address], "cols");
+  else run("agent.focus", { terminal: address });
+}
 function closeSplit() {
   const saved = shared(SAVED);
   if (!saved) return;
@@ -95,7 +105,7 @@ const STATE_LABEL = { blocked: "Needs your go-ahead", error: "Error", working: "
 const ORDER = { blocked: 0, error: 1, working: 2, done: 3, idle: 4 };
 const byUrgency = (a, b) => (ORDER[chatState(a)] ?? 5) - (ORDER[chatState(b)] ?? 5);
 // Agents first, each followed by its own sub-agents; groups ordered by their most urgent member.
-const parentOf = c => c.parent || label(c, "coordinator");   // sub-agent of a chat, or a worker of a coordinator
+const parentOf = c => label(c, "role") === "chat" ? null : (c.parent || label(c, "coordinator"));   // chats you pulled up by name are top-level   // sub-agent of a chat, or a worker of a coordinator
 function groupAgents(chats) {
   const has = a => chats.some(c => String(c.address) === String(a));
   const kids = c => chats.filter(k => parentOf(k) && String(parentOf(k)) === String(c.address)).sort(byUrgency);
@@ -167,7 +177,8 @@ export default class Grove extends View {
         } else if (name === "project-pet") {
           const p = this.data.projects.find(p => p.id === "herdr-workspace") ?? this.data.projects[0];
           if (p) openOverlay({ mod: "grove", kind: "dialog", width: 640, height: 470, props: { view: "project-pet", project: p } });
-        } else if (name === "split") this.openPicker();
+        } else if (/^pull:/.test(name)) pullChat(name.split(":")[1]);
+        else if (name === "split") this.openPicker();
         else if (name === "split-exit") closeSplit();
         else if (/^split-all/.test(name)) openSplit(live().map(x => x.address), name.split(":")[1] ?? "grid");
         else if (name === "split-auto") openSplit(live().filter(x => chatState(x) === "working").map(x => x.address), "grid");

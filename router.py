@@ -625,6 +625,78 @@ def account_remove(account_id):
     return {"removed": account_id, "note": "Its login folder and sign-in were left untouched."}
 
 
+def codex_sessions(query=""):
+    """Saved Codex chats across every Codex account, newest first. A query must match every word in the title or folder."""
+    found = {}
+    for a in config()["accounts"]:
+        if a["provider"] != "codex":
+            continue
+        index = Path(a["home"]) / "session_index.jsonl"
+        if not index.exists():
+            continue
+        for line in index.read_text(encoding="utf-8", errors="ignore").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            old = found.get(row["id"])
+            if not old or row["updated_at"] > old["updated"]:
+                found[row["id"]] = {"id": row["id"], "title": row["thread_name"], "updated": row["updated_at"], "account": a["id"], "home": a["home"]}
+    words = query.lower().split()
+    rows = sorted(found.values(), key=lambda r: r["updated"], reverse=True)
+    for r in rows:
+        files = list((Path(r["home"]) / "sessions").glob(f"*/*/*/*{r['id']}*.jsonl"))
+        r["cwd"] = None
+        if files:
+            try:
+                first = json.loads(files[0].open(encoding="utf-8").readline())
+                r["cwd"] = (first.get("payload") or first).get("cwd")
+            except (ValueError, OSError):
+                pass
+    hit = lambda r: all(w in f"{r['title']} {r['cwd'] or ''}".lower() for w in words)
+    # Automated runs (guardian reviews, daily notes) are not chats you would ask for by name.
+    automated = lambda r: r["title"].startswith(("Guardian review", "Daily Note")) and not any(w in ("guardian", "daily") for w in words)
+    return [r for r in rows if hit(r) and not automated(r)]
+
+
+def resume_chat(query, account_id=None):
+    """Bring a saved Codex chat back as a live Herdr terminal (or reuse the one already open for it)."""
+    if re.fullmatch(r"[0-9a-f-]{36}", query):
+        matches = [r for r in codex_sessions() if r["id"] == query]
+    else:
+        matches = codex_sessions(query)
+    if account_id:
+        matches = [r for r in matches if r["account"] == account_id]
+    if not matches:
+        raise ValueError(f"No saved Codex chat matches {query!r}")
+    bases = {re.sub(r"\s*\(\d+\)$", "", r["title"]) for r in matches}
+    if len(bases) > 1:
+        return {"ambiguous": [{k: r[k] for k in ("id", "title", "updated", "cwd")} for r in matches[:10]]}
+    chat = matches[0]   # newest session with that name
+    for t in core_terminals():
+        if t.get("state") == "live" and hc("get", t["address"], "--json").get("labels", {}).get("herdr.session") == chat["id"]:
+            return {"terminal": t["address"], "title": chat["title"], "reused": True}
+    cwd = chat["cwd"] if chat["cwd"] and Path(chat["cwd"]).is_dir() else str(Path.home())
+    owner = next((p for p in snapshot()["projects"] if chat["cwd"] and Path(chat["cwd"]).resolve().is_relative_to(Path(p["path"]).resolve())), None)
+    labels = ["--label", "herdr.account=" + chat["account"], "--label", "herdr.role=chat", "--label", "herdr.session=" + chat["id"]]
+    if owner:
+        labels += ["--label", "herdr.project=" + owner["id"]]
+    argv = [config()["hc"], "run", "--bg", "--json", "--outlive-parent", "--cwd", cwd, "--name", "chat-" + chat["id"][:8], *labels,
+            config()["python"], str(ROOT / "router.py"), "resume-run", chat["id"], "--account", chat["account"]]
+    result = json.loads(run(argv).stdout)
+    return {"terminal": result.get("address"), "title": chat["title"], "account": chat["account"], "project": owner["id"] if owner else None, "reused": False}
+
+
+def resume_run(session_id, account_id):
+    a = account(account_id)
+    cfg = config()
+    instructions = ((f"All coding work MUST read and follow {cfg['ponytail']}. " if cfg.get("ponytail") else "")
+                    + f"Read and follow the coordination policy at {ROOT / 'POLICY.md'}.")
+    command = [cfg["codex"], "--no-daemon", "resume", session_id, "-c", "forced_login_method=\"chatgpt\"",
+               "-c", "developer_instructions=" + json.dumps(instructions)]
+    return subprocess.call(command, env=environment(a))
+
+
 def setup():
     """First run on a new machine: detect tools, write config.json, install the layout, fetch starter Pokemon."""
     home = Path.home()
@@ -693,6 +765,14 @@ def main():
     p.add_argument("--plan", default="Plus")
     p.add_argument("--model")
     p.add_argument("--home")
+    p = sub.add_parser("chats", help="search saved Codex chats")
+    p.add_argument("query", nargs="?", default="")
+    p = sub.add_parser("resume", help="bring a saved Codex chat back as a live Herdr terminal")
+    p.add_argument("query")
+    p.add_argument("--account")
+    p = sub.add_parser("resume-run")
+    p.add_argument("session")
+    p.add_argument("--account", required=True)
     sub.add_parser("pet-dex")
     p = sub.add_parser("pet-add", help="download and build one Pokemon's original sprites into the companion library")
     p.add_argument("query")
@@ -736,6 +816,12 @@ def main():
             result = account_add(args.provider, args.name, args.plan, args.model, args.home, args.id)
         else:
             result = account_remove(args.id)
+    elif args.command == "chats":
+        result = [{k: r[k] for k in ("id", "title", "updated", "account", "cwd")} for r in codex_sessions(args.query)[:25]]
+    elif args.command == "resume":
+        result = resume_chat(args.query, args.account)
+    elif args.command == "resume-run":
+        sys.exit(resume_run(args.session, args.account))
     elif args.command == "pet-dex":
         sys.path.insert(0, str(ROOT))
         import add_pokemon
