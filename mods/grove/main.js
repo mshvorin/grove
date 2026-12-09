@@ -426,9 +426,9 @@ export default class Grove extends View {
   }
 
   openStats() {
-    const open = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Statistics");
-    if (open) run("tab.select", { id: open.id });
-    else run("tab.new", { name: "Statistics", mod: "grove", props: { view: "stats" } });
+    const stale = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Statistics");   // an older Statistics tab is replaced by the window
+    if (stale) try { run("tab.close", { id: stale.id }); } catch {}
+    openOverlay({ mod: "grove", kind: "dialog", width: 1120, height: 800, props: { view: "stats" } });
   }
 
   loadStats(cx) {
@@ -469,7 +469,8 @@ export default class Grove extends View {
     const share = total ? Math.round(d.automated.tokens / Math.max(1, d.yours.tokens + d.automated.tokens) * 100) : 0;
     return v_flex().size_full().min_h(0).p(24).gap(18).bg(t.background).text_color(t.foreground)
       .child(h_flex().items_center().child(div().flex_1().child(head))
-        .child(this.button("stats-refresh", this.statsLoading ? "Reading…" : "Refresh", (_e, cx) => { if (!this.statsLoading) this.loadStats(cx); })))
+        .child(h_flex().gap(8).child(this.button("stats-refresh", this.statsLoading ? "Reading…" : "Refresh", (_e, cx) => { if (!this.statsLoading) this.loadStats(cx); }))
+          .child(this.button("stats-close", "Close", () => closeOverlay(props().overlay), true))))
       .child(v_flex().id("grove-stats-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(20)
         .child(h_flex().gap(12)
           .child(tile("Tokens", fmt(total), "all accounts"))
@@ -811,7 +812,7 @@ export default class Grove extends View {
   }
 
   petMenu(preview = {}) {
-    openOverlay({ mod: "grove", kind: "dialog", width: 640, height: 580, props: { view: "pet-library", ...preview } });
+    openOverlay({ mod: "grove", kind: "dialog", width: 780, height: 760, props: { view: "pet-library", ...preview } });
   }
 
   // Click-to-wave and right-click-to-browse, attached to real controls (the heading and footer) because
@@ -1025,7 +1026,7 @@ export default class Grove extends View {
     return v_flex().flex_1().min_h(0).gap(8)
       .child(Input.new(this.search).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
       .when(Boolean(this.addError), e => e.child(text(this.addError, 11, AMBER)))
-      .child(text(this.adding ? `Downloading ${this.adding}… this takes a few seconds` : this.dex ? "Click a Pokémon to download its original Mystery Dungeon sprites" : "Loading the Pokémon list…", 10.5, t.dim))
+      .child(text(this.adding ? `Downloading ${this.adding}… this takes a few seconds` : this.dex ? "Click a Pokémon to use it. Any that are not on this computer yet download first." : "Loading the Pokémon list…", 10.5, t.dim))
       .child(v_flex().id("pet-search-list").flex_1().min_h(0).overflow_y_scrollbar().gap(2)
         .children(rows.map(r => h_flex().id(`dex-${r.id}`).px(10).py(7).gap(10).rounded(7).cursor_pointer().text_size(12)
           .hover(s => s.bg(t.raised)).on_click(choose(r))
@@ -1053,7 +1054,7 @@ export default class Grove extends View {
       const index = Math.max(0, dirs.indexOf(dir));
       const file = move.pathPattern ? move.pathPattern.replace("{direction}", index) : move.file;
       const size = move.directionSizes?.[index] ?? move;
-      const d = fit(size.width, size.height, 200);
+      const d = fit(size.width, size.height, 230);
       preview = image(file).w(d.w).h(d.h);
     } else if (face) preview = image(face.file).w(160).h(160);
     const items = isMoves ? moves : faces;
@@ -1061,35 +1062,51 @@ export default class Grove extends View {
     const pick = name => (_e, cx) => { if (isMoves) { this.petMove = name; this.petDir = null; } else this.petFace = name; cx.notify(); };
     const chooseSpecies = x => (_e, cx) => { setShared(PET, x.id); this.petMove = null; this.petFace = null; this.petDir = null; cx.notify(); };
     const portraitOf = x => (x.portraits ?? []).find(f => f.name === "Normal") ?? (x.portraits ?? [])[0];
+    const avatar = (x, size) => { const pf = portraitOf(x); return div().size(size).flex_none().rounded(size / 2).overflow_hidden().bg(t.input).child(pf ? image(pf.file).w(size).h(size) : div().size(size)); };
     const cards = all.map(x => {
-      const on = x.id === sp.id, pf = portraitOf(x);
-      return v_flex().id(`pet-${x.id}`).w(104).flex_none().items_center().gap(4).py(8).rounded(10).cursor_pointer()
-        .bg(on ? t.selected : t.surface).border_2().border_color(on ? t.accent : t.border)
-        .hover(s => s.bg(t.raised)).on_click(chooseSpecies(x))
-        .child(pf ? image(pf.file).w(80).h(80) : div().w(80).h(80))
-        .child(text(x.name, 12, on ? t.foreground : t.muted).font_semibold());
+      const on = x.id === sp.id;
+      return v_flex().id(`pet-${x.id}`).w(80).flex_none().items_center().gap(5).py(8).rounded(12).cursor_pointer()
+        .bg(on ? t.selected : t.surface).border_1().border_color(on ? t.accent : t.border)
+        .hover(s => s.bg(on ? t.selected : t.raised)).on_click(chooseSpecies(x))
+        .child(avatar(x, 44))
+        .child(text(x.name, 11.5, on ? t.foreground : t.muted).font_semibold().truncate());
     });
     const usingFace = face && shared(FACE) === face.name;
     const usingMove = move && shared(CLICK) === move.name;
-    const tab = (id, title) => div().id(`pet-tab-${id}`).px(14).py(7).cursor_pointer().text_size(12).font_semibold()
-      .border_b_2().border_color(this.tab === id ? t.accent : "#00000000").text_color(this.tab === id ? t.foreground : t.dim)
-      .on_click((_e, cx) => { this.tab = id; cx.notify(); }).child(title);
-    return v_flex().size_full().p(18).gap(14).bg(t.popover).text_color(t.foreground)
-      .child(h_flex().items_center().child(text("Choose your companion", 15).font_semibold().flex_1())
-        .child(this.button("pet-size", `Size: ${scaleNow() < 1 ? "Small" : "Large"}`, (_e, cx) => { setShared(SIZE, scaleNow() < 1 ? "large" : "small"); cx.notify(); })))
-      .child(h_flex().gap(10).overflow_x_scroll().children(cards))
-      .child(h_flex().gap(4).child(tab("moves", "Moves")).child(tab("faces", "Expressions")).child(tab("more", "More Pokémon")))
-      .child(this.tab === "more" ? this.petSearch(cx) : h_flex().flex_1().min_h(0).gap(12)
-        .child(v_flex().id("pet-list").w(200).flex_none().min_h(0).overflow_y_scrollbar().gap(2)
-          .children(items.map(x => h_flex().id(`pet-item-${x.name}`).px(10).py(7).rounded(7).cursor_pointer().text_size(12)
-            .bg(x.name === chosen ? t.selected : t.popover).hover(s => s.bg(t.raised)).on_click(pick(x.name)).child(nice(x.name)))))
-        .child(v_flex().flex_1().min_w(0).gap(10).items_center().justify_center().rounded(10).bg(t.surface).p(10)
-          .child(div().flex_1().flex().items_center().justify_center().child(preview ?? text("Nothing to preview.", 11, t.dim)))
-          .when(isMoves && dirs.length > 1, e => e.child(h_flex().flex_wrap().justify_center().gap(4)
-            .children(dirs.map(d => this.button(`pet-dir-${d}`, nice(d), (_e, cx) => { this.petDir = d; cx.notify(); }, d === dir)))))
-          .child(isMoves
-            ? this.button("pet-use-move", usingMove ? "✓ Plays when clicked" : `Play when I click ${sp.name}`, (_e, cx) => { setShared(CLICK, usingMove ? null : move.name); cx.notify(); }, usingMove)
-            : this.button("pet-use-face", usingFace ? "✓ Showing beside Grove" : "Show beside Grove", (_e, cx) => { setShared(FACE, face.name); cx.notify(); }, usingFace))));
+    const seg = (id, title, on, fn) => div().id(id).px(16).py(6).rounded(7).cursor_pointer().text_size(12).font_semibold()
+      .bg(on ? t.selected : "#00000000").text_color(on ? t.foreground : t.dim).hover(s => s.text_color(t.foreground)).on_click(fn).child(title);
+    const tabs = h_flex().gap(2).p(3).rounded(10).bg(t.surface).border_1().border_color(t.border).self_start().flex_none()
+      .child(seg("pet-tab-moves", "Moves", this.tab === "moves", (_e, cx) => { this.tab = "moves"; cx.notify(); }))
+      .child(seg("pet-tab-faces", "Expressions", this.tab === "faces", (_e, cx) => { this.tab = "faces"; cx.notify(); }))
+      .child(seg("pet-tab-more", `Browse all ${this.dex?.length || 964}`, this.tab === "more", (_e, cx) => { this.tab = "more"; cx.notify(); }));
+    const big = scaleNow() >= 1;
+    const sizeToggle = h_flex().gap(2).p(3).rounded(10).bg(t.surface).border_1().border_color(t.border)
+      .child(seg("pet-size-small", "Small", !big, (_e, cx) => { setShared(SIZE, "small"); cx.notify(); }))
+      .child(seg("pet-size-large", "Large", big, (_e, cx) => { setShared(SIZE, "large"); cx.notify(); }));
+    const listRow = x => h_flex().id(`pet-item-${x.name}`).items_center().gap(8).px(10).py(7).rounded(8).cursor_pointer().text_size(12)
+      .bg(x.name === chosen ? t.selected : "#00000000").text_color(x.name === chosen ? t.foreground : t.muted)
+      .hover(s => s.bg(x.name === chosen ? t.selected : t.raised)).on_click(pick(x.name))
+      .child(div().size(6).rounded(3).bg(x.name === chosen ? t.accent : "#00000000")).child(nice(x.name));
+    const stage = v_flex().flex_1().min_w(0).min_h(0).gap(12).p(14).rounded(12).bg("#060b08").border_1().border_color(t.border)
+      .child(h_flex().items_center().child(text(`${sp.name} · ${nice(chosen ?? "")}`, 12, t.muted).flex_1())
+        .child(text(isMoves ? "Animation preview" : "Portrait", 10.5, t.dim)))
+      .child(div().flex_1().min_h(0).flex().items_center().justify_center().child(preview ?? text("Nothing to preview.", 11, t.dim)))
+      .when(isMoves && dirs.length > 1, e => e.child(h_flex().flex_wrap().justify_center().gap(4)
+        .children(dirs.map(d => this.button(`pet-dir-${d}`, nice(d), (_e, cx) => { this.petDir = d; cx.notify(); }, d === dir)))))
+      .child(isMoves
+        ? this.button("pet-use-move", usingMove ? "✓ Plays when clicked" : `Play when I click ${sp.name}`, (_e, cx) => { setShared(CLICK, usingMove ? null : move.name); cx.notify(); }, usingMove)
+        : this.button("pet-use-face", usingFace ? "✓ Showing beside Grove" : "Show beside Grove", (_e, cx) => { setShared(FACE, face.name); cx.notify(); }, usingFace));
+    return v_flex().size_full().p(22).gap(14).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().flex_none().items_center().gap(12)
+        .child(v_flex().flex_1().gap(2).child(text("Choose your companion", 18).font_semibold())
+          .child(text("Pick who walks along your agents card, then how they move and look.", 11.5, t.dim)))
+        .child(sizeToggle)
+        .child(this.button("pet-close", "Done", () => closeOverlay(props().overlay), true)))
+      .child(h_flex().id("pet-cards").flex_none().gap(8).pb(4).overflow_x_scroll().children(cards))
+      .child(tabs)
+      .child(this.tab === "more" ? this.petSearch(cx) : h_flex().flex_1().min_h(0).gap(14)
+        .child(v_flex().id("pet-list").w(190).flex_none().min_h(0).overflow_y_scrollbar().gap(2).children(items.map(listRow)))
+        .child(stage));
   }
 
   editor(cx) {

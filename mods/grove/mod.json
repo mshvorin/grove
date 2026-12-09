@@ -16,14 +16,7 @@
     },
     {
       "title": "Grove: statistics",
-      "command": "tab.new",
-      "args": {
-        "name": "Statistics",
-        "mod": "grove",
-        "props": {
-          "view": "stats"
-        }
-      },
+      "command": "grove.stats",
       "words": "statistics usage tokens charts history"
     },
     {
