@@ -206,7 +206,7 @@ def bulk(workers=6, chunk=24):
             try:
                 fetch(r)
             except BaseException as exc:
-                return str(exc)
+                return str(exc) or type(exc).__name__
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             fetched = list(pool.map(get_one, part))
         for r, err in zip(part, fetched):
@@ -214,7 +214,7 @@ def bulk(workers=6, chunk=24):
                 try:
                     build(r)
                 except BaseException as exc:
-                    err = str(exc)
+                    err = str(exc) or type(exc).__name__
             if err:
                 errors[r['id']] = err
                 shutil.rmtree(builder.SOURCE / r['id'], ignore_errors=True)

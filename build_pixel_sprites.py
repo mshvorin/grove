@@ -113,6 +113,10 @@ def rotate(frames, durations, offset):
 
 def patrol(sprites, dest):
     clips = {(name, d): sprites.frames(name, d) for name, ds in (('Walk', [2, 6]), ('Idle', [0, 1, 2, 6, 7])) for d in ds}
+    widest = max(f.width for fs, _ in clips.values() for f in fs)
+    if widest > 120:   # very wide Pokemon would leave no room to crawl in the strip: shrink the patrol clip only
+        k = 120 / widest
+        clips = {key: ([f.resize((max(1, round(f.width * k)), max(1, round(f.height * k))), Image.NEAREST) for f in fs], ds) for key, (fs, ds) in clips.items()}
     height = max(f.height for fs, _ in clips.values() for f in fs)
     half = max(f.width for fs, _ in clips.values() for f in fs) / 2
     left, right = math.ceil(half + 4), math.floor(LANE - half - 4)
