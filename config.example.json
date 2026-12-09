@@ -1,0 +1,14 @@
+{
+  "python": "",
+  "hc": "",
+  "codex": "",
+  "claude": "",
+  "app": "",
+  "appHome": "",
+  "memory": "",
+  "ponytail": "",
+  "reservePercent": 20,
+  "maxWorkers": 2,
+  "quotaMaxAgeSeconds": 300,
+  "accounts": []
+}

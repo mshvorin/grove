@@ -1,0 +1,28 @@
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Grove project tracker",
+      "command": "tab.new",
+      "args": {
+        "name": "Project tracker",
+        "mod": "grove",
+        "props": {
+          "view": "dashboard"
+        }
+      },
+      "words": "projects accounts usage agents"
+    },
+    {
+      "title": "Grove: jump to the chat that needs me",
+      "command": "grove.needs-me",
+      "words": "blocked approve waiting go-ahead needs me"
+    },
+    {
+      "title": "Grove: choose my Pok\u00e9mon",
+      "command": "grove.pet-menu",
+      "words": "pokemon companion pet treecko"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+data/
+backup/
+out/
+dist/
+__pycache__/
+config.json
+mascot/
