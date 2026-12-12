@@ -73,6 +73,30 @@ class RouterContract(unittest.TestCase):
             self.assertIn("--no-daemon", run.call_args.args[0])
             save.assert_not_called()
 
+    def test_role_helpers_preserve_worker_recursion_guard(self):
+        with mock.patch.object(router, "project", return_value={"name": "P", "path": "C:/proj"}), \
+             mock.patch.object(router, "session_dir", return_value=router.ROOT / "data"):
+            for role in ("coordinator", "chat", "named-role"):
+                prompt = router.prompt_for("x", role)
+                self.assertIn("delegate command", prompt)
+                self.assertNotIn("Do not start agents", prompt)
+                self.assertIn("review each helper's report", prompt)
+        with mock.patch.dict(os.environ, {"HERDR_ROLE": "worker"}):
+            with self.assertRaisesRegex(RuntimeError, "Workers cannot"):
+                router.delegate(None)
+
+    def test_bookkeeping_roles_use_light_model_and_wait(self):
+        a = next(x for x in router.config()["accounts"] if x["provider"] == "codex")
+        with mock.patch.object(router, "project", return_value={"name": "P", "path": "C:/proj"}), \
+             mock.patch.object(router, "session_dir", return_value=router.ROOT / "data"):
+            for role in ("deliverables", "backlog"):
+                command = router.launch_command(a, "x", role)
+                self.assertEqual(command[command.index("-m") + 1], "gpt-6-luna")
+                self.assertIn('model_reasoning_effort="low"', command)
+                self.assertIn("Do not delegate, start agents, or start work yourself", command[-1])
+                self.assertIn("Never edit project code", command[-1])
+                self.assertNotIn("runner delegate command", command[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

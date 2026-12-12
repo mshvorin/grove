@@ -1,9 +1,13 @@
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { layout, theme, run, agents, terminals, spaces, focused, exec, checking, shared, setShared, props, openOverlay, closeOverlay, pickFolder, window, notify, nextCommand } from "herdr";
+import { layout, theme, run, agents, terminals, spaces, focused, exec, checking, shared, setShared, props, openOverlay, closeOverlay, pickFolder, window, notify, nextCommand, readTextFile, writeTextFile, pickFiles, hc } from "herdr";
 
 const PYTHON = "__GROVE_PYTHON__";
 const SCRIPT = "__GROVE_SCRIPT__";
+// Real file drag out of Deliverables (see grove/dragout.cs): one helper runs while Deliverables is open;
+// a press on a row only writes this note, so clicks never start a process.
+const DRAG_HELPER = SCRIPT.replace(/[\\/][^\\/]+$/, "") + "/grove/dragout.exe";
+const DRAG_ARM = SCRIPT.replace(/[\\/][^\\/]+$/, "") + "/out/dragout.arm";
 const GREEN = "#8BE28F";
 const GOLD = "#B6E37A";
 // Original Mystery Dungeon item sprites (PMDCollab RawAsset), one per project by name hash; native integer 2x.
@@ -30,6 +34,7 @@ const px = n => Math.round(n * scaleNow());
 const FACE = "grove.pet.face";
 const CLICK = "grove.pet.click";
 const CHATPETS = "grove.pet.chats";
+const HELPERPETS = "grove.pet.helpers";
 const STATE_MOVE = { working: "Walk", blocked: "Pain", error: "Pain", done: "Pose", idle: "Sleep" };
 const DIRECTIONS = ["Down", "DownRight", "Right", "UpRight", "Up", "UpLeft", "Left", "DownLeft"];
 const nice = name => String(name).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
@@ -57,6 +62,19 @@ const pinnedFirst = list => {
 const NICK = "grove.nicks";
 const LAYOUTS = "grove.layouts";
 const chatTitle = t => (shared(NICK) ?? {})[t.address] || agents().find(a => a.address === t.address)?.title || t.title || t.name || t.address;
+// Roles (data/roles.json): one Pokemon per job. The live chat with the role's project and kind holds it,
+// A named terminal owns its role exclusively; a stale preference leaves the role vacant.
+const roleHolders = (roles, chats) => {
+  const out = {}, taken = new Set();
+  for (const r of roles ?? []) {
+    const fits = chats.filter(c => !temporaryHelper(c) && !taken.has(c.address) && label(c, "project") === r.project && (label(c, "role") ?? "chat") === r.kind);
+    const c = r.prefer ? fits.find(c => c.address === r.prefer) : fits[0];
+    if (c) { out[c.address] = r; taken.add(c.address); }
+  }
+  return out;
+};
+const rolePet = r => r.pokemon ?? shared(PET) ?? "treecko";
+const temporaryHelper = c => label(c, "role") === "worker" && Boolean(label(c, "coordinator"));
 const chatState = t => typeof t.status === "string" ? t.status : t.status?.state ?? "idle";
 // Split view: a window overlay whose layout tree holds the chosen live terminals in many arrangements.
 const PRESETS = [["cols", "Columns"], ["rows", "Rows"], ["grid", "Grid"], ["grid3", "Grid 3-wide"], ["grid2", "Grid 2-wide"], ["main-left", "Main left"], ["main-top", "Main top"], ["center", "Main center"]];
@@ -86,18 +104,24 @@ function splitTree(a, preset) {
 const SAVED = "grove.split.saved";
 const SEL = "grove.split.sel";
 const PRESET = "grove.split.preset";
+// A pinned layout { preset, chats: [pinKey] } is kept: automatic re-arrangements use its preset, and
+// Grove brings it back after an update or reinstall resets the layout. Your own choices move the pin.
+const LPIN = "grove.layout.pin";
 function swapMain(node, replacement) {
   if (node.id === "main") return replacement;
   return node.children ? { ...node, children: node.children.map(c => swapMain(c, replacement)) } : node;
 }
-function openSplit(terminals, preset = "grid") {
+function openSplit(terminals, preset = "grid", yours = false) {
   if (!terminals.length) return;
+  const pin = shared(LPIN);
+  if (pin && !yours) preset = pin.preset;
   const saved = shared(SAVED) ?? layout();
   if (!saved || typeof saved !== "object") { notify({ title: "Split view", body: `layout() gave ${typeof saved}`, level: "error" }); return; }
   setShared(SAVED, saved);
   terminals = pinnedFirst(terminals);
   setShared(SEL, terminals);
   setShared(PRESET, preset);
+  if (pin && yours) setShared(LPIN, { preset, chats: terminals.map(a => live().find(c => c.address === a)).filter(Boolean).map(pinKey) });
   try { run("layout.set", { layout: swapMain(saved, { ...splitTree(terminals, preset), id: "split-root" }) }); }
   catch (e) { notify({ title: "Split view", body: String(e.message ?? e), level: "error" }); }
 }
@@ -122,7 +146,28 @@ function freePanes(list, preset) {
     try { run("terminal.keep", { terminal: a, place }); } catch {}
   });
 }
+function pinLayout(on) {
+  const sel = shared(SEL) ?? [];
+  setShared(LPIN, on && shared(SAVED) && sel.length ? { preset: shared(PRESET) ?? "grid", chats: sel.map(a => live().find(c => c.address === a)).filter(Boolean).map(pinKey) } : null);
+}
+// After an update or reinstall the layout file comes back without the split view. Put back the pinned
+// layout, or else the split that was on screen, instead of leaving the bar showing a layout that is gone.
+function restoreSplit() {
+  const cur = layout();
+  if (!cur || typeof cur !== "object") return;
+  const has = JSON.stringify(cur).includes('"split-root"');
+  const pin = shared(LPIN), chats = live();
+  const list = pin ? pin.chats.map(k => chats.find(c => pinKey(c) === k)?.address).filter(Boolean)
+    : (shared(SEL) ?? []).filter(a => chats.some(c => c.address === a));
+  if (!list.length || (!pin && !shared(SAVED))) return;
+  const want = pinnedFirst(list), preset = pin?.preset ?? shared(PRESET) ?? "grid";
+  if (has && shared(PRESET) === preset && JSON.stringify(shared(SEL)) === JSON.stringify(want)) return;
+  if (has && !pin) return;                     // a split is on screen and nothing is pinned: leave it alone
+  if (!has) setShared(SAVED, cur);             // the saved original is stale after a reset; use what is on screen now
+  openSplit(want, preset);
+}
 function closeSplit() {
+  setShared(LPIN, null);                       // leaving split view is your choice, so it also unpins
   const saved = shared(SAVED);
   if (!saved) return;
   run("layout.set", { layout: saved });
@@ -135,7 +180,7 @@ const STATE_LABEL = { blocked: "Needs your go-ahead", error: "Error", working: "
 const ORDER = { blocked: 0, error: 1, working: 2, done: 3, idle: 4 };
 const byUrgency = (a, b) => (ORDER[chatState(a)] ?? 5) - (ORDER[chatState(b)] ?? 5);
 // Agents first, each followed by its own sub-agents; groups ordered by their most urgent member.
-const parentOf = c => label(c, "role") === "chat" ? null : (c.parent || label(c, "coordinator"));   // chats you pulled up by name are top-level   // sub-agent of a chat, or a worker of a coordinator
+const parentOf = c => label(c, "coordinator") || (label(c, "role") === "chat" ? null : c.parent);   // explicit assignment wins over the terminal that launched it
 const RECENT = "grove.recent";
 const recency = c => (shared(RECENT) ?? {})[c.address] ?? c.status_ms ?? c.created_ms ?? 0;
 // The main agent: the chat you marked main in the split strip, else the lead Claude chat, else the newest chat.
@@ -155,7 +200,13 @@ function groupAgents(chats) {
   const stamp = c => Math.max(recency(c), ...kids(c).map(recency));
   const pinAt = c => { const i = pinnedKeys().indexOf(pinKey(c)); return i < 0 ? 99 : i; };
   const rank = c => c === main || kids(c).includes(main) ? -2 : pinAt(c) < 99 ? -1 : urgency(c) <= 1 ? 0 : 1;
-  return chats.filter(c => !parentOf(c) || !has(parentOf(c))).sort((a, b) => rank(a) - rank(b) || (rank(a) === -1 ? pinAt(a) - pinAt(b) : rank(a) === 1 ? stamp(b) - stamp(a) : urgency(a) - urgency(b))).flatMap(c => [c, ...kids(c)]);
+  const seen = new Set();
+  const family = c => {
+    if (seen.has(c.address)) return [];
+    seen.add(c.address);
+    return [c, ...kids(c).flatMap(family)];
+  };
+  return chats.filter(c => !parentOf(c) || !has(parentOf(c))).sort((a, b) => rank(a) - rank(b) || (rank(a) === -1 ? pinAt(a) - pinAt(b) : rank(a) === 1 ? stamp(b) - stamp(a) : urgency(a) - urgency(b))).flatMap(family);
 }
 const stateColor = s => s === "working" ? GREEN : s === "blocked" || s === "error" ? AMBER : s === "done" ? "#A1B4ED" : theme().dim;
 
@@ -190,7 +241,17 @@ export default class Grove extends View {
       this.chatResults = []; this.searchChats(cx);
     }
     this.handle = cx.focus_handle();
-    if (["nickname", "layouts", "chat-browser"].includes(view0)) return;
+    if (view0 === "deliverables") {
+      exec(DRAG_HELPER, ["--serve", DRAG_ARM], { timeout: 4 * 3600000 }).catch(() => {});   // exits at once if already running
+      this.armWrite = readTextFile(DRAG_ARM).then(t => { this.armText = t; }).catch(() => { this.armText = null; });
+      this.delivSearch = InputState.new({ placeholder: "Search this view" });
+      this.delivSearch.on("change", (_e, cx) => cx.notify());
+    }
+    if (view0 === "images") {
+      this.imgNote = InputState.new({ placeholder: "Add a message (optional)" });
+      this.imgNote.on("change", (_e, cx) => cx.notify());
+    }
+    if (["nickname", "layouts", "chat-browser", "deliverables", "images"].includes(view0)) return;
     // One-time state flip; the native transitions do the animating (no polling).
     if (!checking()) cx.timer.after(16, cx => { this.entered = true; cx.notify(); });
     if (props()?.view === "edit") {
@@ -208,7 +269,7 @@ export default class Grove extends View {
     cx.timer.every(400, cx => {
       const key = [shared(PET), shared(FACE), shared(CLICK), shared(SIZE), shared(PRESET), JSON.stringify(shared(CHATPETS)), JSON.stringify(shared(SEL)), shared(SAVED) ? 1 : 0].join("|");
       if (key !== this.petKey) { this.petKey = key; cx.notify(); }
-      if ((props()?.view ?? "sidebar") === "sidebar") { this.watchUsage(); this.trackRecent(); }
+      if ((props()?.view ?? "sidebar") === "sidebar") { this.watchUsage(); this.trackRecent(); this.pollDeliveries(); }
     });
     if (["split-bar", "split-picker", "layout-bar"].includes(props()?.view)) { this.sel = []; this.preset = "grid"; return; }
     if (checking()) return;
@@ -221,7 +282,11 @@ export default class Grove extends View {
       if (stale()) this.reload(cx, "auto");
     });
     if (stale()) this.reload(cx, "auto");
-    if ((props()?.view ?? "sidebar") === "sidebar") this.commands(cx);
+    if ((props()?.view ?? "sidebar") === "sidebar") {
+      this.commands(cx);
+      cx.timer.after(2500, () => { try { restoreSplit(); } catch {} });
+      cx.timer.every(4000, () => { if (shared(LPIN)) try { restoreSplit(); } catch {} });
+    }
   }
 
   // Sidebar-only test commands that run the same callbacks as clicks.
@@ -260,6 +325,10 @@ export default class Grove extends View {
           else if (["idle", "working", "attention", "sleep", "auto"].includes(pose)) this.override = pose === "auto" ? null : pose;
         } else if (name === "stats") this.openStats();
         else if (name === "chats") this.openChats();
+        else if (name === "deliverables") this.openDeliverables();
+        else if (name === "images") this.openImages();
+        else if (name.startsWith("stats:")) openOverlay({ mod: "grove", kind: "dialog", width: 1180, height: 840, props: { view: "stats", tab: name.slice(6) } });
+        else if (name.startsWith("deliv-open:")) openOverlay({ mod: "grove", kind: "dialog", width: 1480, height: 820, props: { view: "deliverables", open: name.slice(11) } });
         else if (/^pin:/.test(name)) { const c = live().find(x => x.address === name.slice(4)); if (c) { setPin(c, true); cx.notify(); } }
         else if (name === "free") freePanes(shared(SEL) ?? [], shared(PRESET) ?? "cols");
         else if (name === "agents-all") { this.agentsAll = !this.agentsAll; cx.notify(); }
@@ -267,7 +336,7 @@ export default class Grove extends View {
         else if (name === "layouts") this.openLayouts();
         else if (/^nick:/.test(name)) { const [, a, ...n] = name.split(":"); setShared(NICK, { ...(shared(NICK) ?? {}), [a]: n.join(":") }); cx.notify(); }
         else if (/^save-layout:/.test(name)) { const sel = shared(SEL) ?? [], chats = live(); setShared(LAYOUTS, [...(shared(LAYOUTS) ?? []).filter(l => l.name !== name.slice(12)), { name: name.slice(12), preset: shared(PRESET) ?? "grid", chats: sel.map(a => ({ address: a, title: chatTitle(chats.find(c => c.address === a) ?? { address: a }) })) }]); }
-        else if (name === "tracker") run("tab.new", { name: "Project tracker", mod: "grove", props: { view: "dashboard" } });
+        else if (name === "tracker") this.openTracker();
         cx.notify();
       }
     });
@@ -345,12 +414,28 @@ export default class Grove extends View {
 
   button(id, title, fn, primary = false) {
     const t = theme();
-    return h_flex().id(id).h(29).px(10).items_center().justify_center().rounded(7).text_size(11.5)
-      .bg(primary ? "#244F3C" : t.raised).border_1().border_color(primary ? "#3C7A59" : t.border)
-      .text_color(primary ? "#BCEBD2" : t.foreground).cursor_pointer()
+    return h_flex().id(id).h(30).px(13).gap(6).items_center().justify_center().rounded(9).text_size(11.5)
+      .bg(primary ? "#27603F" : t.raised)
+      .border_1().border_color(primary ? "#4FA077" : t.border).shadow_sm()
+      .text_color(primary ? "#DDF7E8" : t.foreground).when(primary, e => e.font_semibold()).cursor_pointer()
       .transition("opacity", EASE)
-      .hover(s => s.opacity(0.85)).active(s => s.opacity(0.62))
+      .hover(s => s.border_color(primary ? "#8BE2AE" : "#5F9C7B").text_color(primary ? "#FFFFFF" : GREEN))
+      .active(s => s.opacity(0.7))
       .on_click(fn).child(title);
+  }
+
+  // A sidebar action: colored icon badge, title and a live hint; the border lights up in its color on hover.
+  tile(id, icon, title, hint, color, fn) {
+    const t = theme();
+    return h_flex().id(id).flex_1().min_w(0).gap(10).p(10).rounded(12).cursor_pointer()
+      .bg(t.raised).border_1().border_color(t.border).shadow_sm()
+      .transition("opacity", EASE).hover(s => s.border_color(color)).active(s => s.opacity(0.75))
+      .on_click(fn)
+      .child(div().size(32).flex_none().rounded(9).flex().items_center().justify_center()
+        .bg(`${color}22`).border_1().border_color(`${color}66`).text_size(15).text_color(color).child(icon))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(text(title, 12).font_semibold().truncate())
+        .child(text(hint, 10, t.dim).truncate()));
   }
 
   pill(value, color = GREEN) {
@@ -373,6 +458,14 @@ export default class Grove extends View {
   }
 
   // Remember when each chat last changed state, so the agents list can show the most recently active first.
+  pollDeliveries() {
+    if (this.delivPolling || Date.now() - (this.delivAt ?? 0) < 20000) return;
+    this.delivPolling = true; this.delivAt = Date.now();
+    exec(PYTHON, [SCRIPT, "deliver", "list"], { timeout: 20000 }).then(r => {
+      try { this.delivCount = JSON.parse(r.stdout).items.filter(i => i.status === "ready").length; } catch {}
+    }).catch(() => {}).finally(() => { this.delivPolling = false; });
+  }
+
   trackRecent() {
     this.lastState ??= {};
     const now = Date.now(), recent = { ...(shared(RECENT) ?? {}) };
@@ -397,6 +490,377 @@ export default class Grove extends View {
       }
       this.prevLeft[a.id] = a.remaining;
     }
+  }
+
+  openDeliverables() { openOverlay({ mod: "grove", kind: "dialog", width: 1480, height: 820, props: { view: "deliverables" } }); }
+  // Send an image to a chat: paste from the clipboard, pick or drop files, preview, then send its path.
+  openImages() { openOverlay({ mod: "grove", kind: "dialog", width: 1120, height: 760, props: { view: "images" } }); }
+
+  inboxDo(args, cx) {
+    this.imgBusy = true; this.imgError = ""; this.imgSent = "";
+    cx.spawn(async cx => {
+      try {
+        const r = await this.api(["inbox", ...args]);
+        this.imgs = r.items;
+        if (r.added?.length) { this.imgSel = r.added[r.added.length - 1]; this.imgFull = false; }
+      } catch (e) { this.imgError = String(e.message ?? e); }
+      this.imgBusy = false; cx.notify();
+    });
+  }
+
+  imagesView(cx) {
+    const t = theme();
+    if (!this.imgs && !this.imgBusy && !this.imgError) this.inboxDo(["list"], cx);
+    const items = this.imgs ?? [];
+    const sel = items.find(i => i.path === this.imgSel) ?? items[0];
+    const chats = live();
+    const roles = roleHolders(this.data?.roles, chats);
+    const nameOf = c => { const r = roles[c.address]; return r ? `${this.species().find(x => x.id === rolePet(r))?.name ?? ""} · ${r.title}` : chatTitle(c); };
+    const target = chats.find(c => c.address === this.imgTo) ?? chats.find(c => roles[c.address]?.id === "coordinator") ?? chats[0];
+    const BW = 740, BH = 520, fit = sel ? (this.imgFull ? 1 : Math.min(1, BW / sel.w, BH / sel.h)) : 1;
+    const kb = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
+    const send = cx => {
+      if (!sel || !target) return;
+      const note = (this.imgNote.value() ?? "").trim().replace(/\s+/g, " ");
+      const msg = `${note ? `${note} ` : ""}[image: ${sel.path}]`, to = target.address, who = nameOf(target);
+      cx.spawn(async cx => {
+        try {
+          await hc(["send", to, msg]);
+          run("terminal.send_key", { keys: "enter", terminal: to });
+          this.imgSent = `Sent to ${who}`; this.imgError = ""; this.imgNote.set_value("");
+        } catch (e) { this.imgError = `Could not send: ${e.message ?? e}`; }
+        cx.notify();
+      });
+    };
+    const head = h_flex().flex_none().h(52).px(16).gap(8).items_center().bg(t.surface).border_b_1().border_color(t.border)
+      .child(text("Send an image", 15).font_semibold().flex_1())
+      .child(this.button("img-paste", "⎘ Paste from clipboard", (_e, cx) => this.inboxDo(["paste"], cx)))
+      .child(this.button("img-pick", "＋ Choose files", (_e, cx) => cx.spawn(async cx => { try { const p = await pickFiles({ multiple: true, prompt: "Add" }); if (p?.length) this.inboxDo(["add", ...p], cx); } catch {} })))
+      .child(this.button("img-close", "Close", () => closeOverlay(props().overlay)));
+    const stage = v_flex().flex_1().h_full().min_w(0).min_h(0).gap(8).p(14)
+      .child(div().id("img-stage").flex_1().min_h(0).rounded(10).bg("#0B100D").border_1().border_color(t.border).overflow_scroll()
+        .child(sel
+          ? div().min_w_full().min_h_full().flex().items_center().justify_center().p(10).cursor_pointer()
+              .on_click((_e, cx) => { this.imgFull = !this.imgFull; cx.notify(); })
+              .tooltip(this.imgFull ? "Click to fit" : "Click for actual size")
+              .child(image(sel.file).w(Math.round(sel.w * fit)).h(Math.round(sel.h * fit)))
+          : v_flex().size_full().items_center().justify_center().gap(8)
+              .child(text("◩", 40, t.dim))
+              .child(text(this.imgBusy ? "Working…" : "Paste a screenshot, choose files, or drop images anywhere here.", 13, t.muted))))
+      .when(Boolean(sel), e => e.child(h_flex().gap(12).child(text(sel.name, 12).truncate().flex_1())
+        .child(text(`${sel.w} × ${sel.h} · ${kb(sel.size)} · ${this.imgFull ? "actual size" : fit < 1 ? `${Math.round(fit * 100)}%` : "100%"}`, 11, t.dim))));
+    const side = v_flex().w(300).flex_none().h_full().p(14).gap(8).bg(t.surface).border_l_1().border_color(t.border)
+      .child(text("SEND TO", 10, t.dim))
+      .child(v_flex().id("img-targets").flex_1().min_h(0).overflow_y_scrollbar().gap(2).children(chats.map(c => {
+        const on = target?.address === c.address;
+        return h_flex().id(`img-to-${c.address}`).gap(8).px(8).py(6).rounded(7).items_center().cursor_pointer()
+          .bg(on ? t.selected : "#00000000").when(!on, e => e.hover(s => s.bg(t.hover)))
+          .on_click((_e, cx) => { this.imgTo = c.address; cx.notify(); })
+          .child(text(on ? "●" : "○", 11, on ? GREEN : t.dim))
+          .child(v_flex().flex_1().min_w(0).child(text(nameOf(c), 12).truncate()).child(text(`${STATE_LABEL[chatState(c)] ?? chatState(c)} · ${c.address}`, 10, t.dim)));
+      })))
+      .child(Input.new(this.imgNote).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+      .child(this.button("img-send", target ? `Send to ${nameOf(target)}` : "No chat to send to", (_e, cx) => send(cx), true))
+      .when(Boolean(this.imgSent), e => e.child(text(`✓ ${this.imgSent}`, 11.5, GREEN)))
+      .when(Boolean(this.imgError), e => e.child(text(this.imgError, 11.5, AMBER)))
+      .child(text("The chat gets the image's file path and reads it from there.", 10.5, t.dim));
+    const strip = h_flex().id("img-strip").flex_none().h(84).px(14).gap(8).items_center().overflow_x_scroll().border_t_1().border_color(t.border)
+      .children(items.map((i, k) => {
+        const on = sel?.path === i.path, f = Math.min(64 / i.w, 56 / i.h);
+        return div().id(`img-thumb-${k}`).flex_none().size(68).p(2).rounded(7).flex().items_center().justify_center().cursor_pointer()
+          .bg(on ? t.selected : t.raised).border_1().border_color(on ? GREEN : t.border).tooltip(i.name)
+          .on_click((_e, cx) => { this.imgSel = i.path; this.imgFull = false; cx.notify(); })
+          .child(image(i.file).w(Math.max(1, Math.round(i.w * f))).h(Math.max(1, Math.round(i.h * f))));
+      }));
+    return v_flex().size_full().bg(t.background).text_color(t.foreground)
+      .on_drop(({ paths }) => { if (paths?.length) this.inboxDo(["add", ...paths], cx); })
+      .child(head)
+      .child(h_flex().flex_1().min_h(0).items_stretch().child(stage).child(side))
+      .when(items.length > 0, e => e.child(strip));
+  }
+
+  readyCount() { return (this.delivCount ?? 0); }
+
+  loadDeliverables(cx) {
+    this.delivLoading = true;
+    cx.spawn(async cx => {
+      try { this.deliv = await this.api(["deliver", "list"]); this.delivError = ""; } catch (e) { this.delivError = String(e.message); }
+      this.delivLoading = false; cx.notify();
+    });
+  }
+
+  setDelivery(id, status, cx) {
+    cx.spawn(async cx => {
+      try { await this.api(["deliver", "set", "--id", id, "--status", status]); } catch (e) { this.delivError = String(e.message); }
+      this.loadDeliverables(cx);
+    });
+  }
+
+  deliverablesView(cx) {
+    const t = theme();
+    if (!this.deliv && !this.delivLoading) this.loadDeliverables(cx);
+    const all = this.deliv?.items ?? [];
+    const projects = this.deliv?.projects ?? [];
+    const filter = this.delivFilter ?? "active";
+    const COLOR = { ready: AMBER, live: GREEN, done: t.dim };
+    const WORDS = { ready: "Ready", live: "Live", done: "Done" };
+    const NEXT = { ready: "live", live: "done", done: "ready" };
+    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const when = sec => { if (!sec) return ""; const d = new Date(sec * 1000), h = d.getHours(); return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
+    const size = n => n == null ? "" : n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${Math.round(n / 1e3)} KB` : `${n} bytes`;
+    const extOf = name => { const m = /\.([A-Za-z0-9]{1,6})$/.exec(name || ""); return m ? m[1].toLowerCase() : ""; };
+    const isFolderPath = p => Boolean(p) && !extOf(p);
+    const TYPES = { exe: "Application", dll: "Application extension", json: "JSON file", txt: "Text document", md: "Markdown file", py: "Python file",
+      ps1: "PowerShell script", cmd: "Windows command script", bat: "Windows batch file", zip: "Compressed (zipped) folder", pdf: "PDF document",
+      csv: "CSV file", toml: "TOML file", asp: "ASP page", inc: "Include file", html: "HTML document", js: "JavaScript file", css: "Stylesheet",
+      log: "Log file", spec: "PyInstaller spec", sql: "SQL file", xlsx: "Excel workbook", docx: "Word document", png: "PNG image", jpg: "JPEG image", env: "Environment file" };
+    const typeOf = (name, folder, kind) => kind === "deploy" ? "Deployment" : folder ? "File folder" : TYPES[extOf(name)] ?? (extOf(name) ? `${extOf(name).toUpperCase()} file` : "File");
+    const TINT = { exe: GREEN, dll: GREEN, zip: "#C9A2F0", ps1: "#8FB8F0", cmd: "#8FB8F0", bat: "#8FB8F0", py: "#8FB8F0", js: "#8FB8F0",
+      json: "#7FD3D8", csv: "#7FD3D8", toml: "#7FD3D8", sql: "#7FD3D8", pdf: RED, log: t.dim };
+    const SAFE_OPEN = new Set(["txt", "json", "md", "csv", "pdf", "log", "toml", "html", "png", "jpg", "xlsx", "docx", "spec"]);
+    const icon = (name, folder, kind) => kind === "deploy"
+      ? div().w(15).flex_none().text_size(12).text_color(GREEN).child("☁")
+      : svg(folder ? "mods/files/folder.svg" : "mods/files/file.svg").size(15).flex_none().text_color(folder ? AMBER : TINT[extOf(name)] ?? t.muted);
+    const reveal = p => exec("explorer.exe", [isFolderPath(p) ? p : `/select,${p}`]).catch(() => {});
+    const openFile = p => exec("explorer.exe", [p]).catch(() => {});
+    const dragOut = p => exec("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+      "-File", SCRIPT.replace(/[\\/][^\\/]+$/, "") + "\\grove\\dragout.ps1", p], { timeout: 600000 }).catch(() => {});
+    const leaf = p => (p || "").split(/[\\/]/).pop();
+    // Real OS drag: tell the running helper which file this press is on; it takes over if the mouse moves.
+    const realDrag = p => {
+      const next = `${Date.now()}\n${p}`;
+      const write = () => writeTextFile(DRAG_ARM, next, this.armText ?? null).then(() => { this.armText = next; });
+      this.armWrite = (this.armWrite ?? Promise.resolve()).then(write)
+        .catch(() => readTextFile(DRAG_ARM).then(t => { this.armText = t; return write(); })).catch(() => {});
+    };
+    const tip = (name, type, sz, mt, path) => [name, `Type: ${type}`, sz ? `Size: ${sz}` : "", mt ? `Modified: ${mt}` : "", path ? `Location: ${path.replace(/[\\/][^\\/]+$/, "")}` : ""].filter(Boolean).join("\n");
+    const q = (this.delivSearch?.value() ?? "").trim().toLowerCase();
+    const sort = shared("grove.deliverables.sort") ?? { key: "name", dir: 1 };
+
+    if (props()?.open && !this.delivOpened && all.length) {          // QA/deep link: open one deliverable's folder
+      this.delivOpened = true;
+      const hit = all.find(i => i.title.toLowerCase().includes(props().open.toLowerCase()) && i.exists);
+      if (hit) { this.delivDir = { id: hit.id, root: hit.path, path: hit.path }; this.delivFilter = "active"; this.loadListing(hit.path, cx); }
+    }
+    const dir = this.delivDir;                       // { id, root, path } while browsing inside a deliverable
+    const item = dir ? all.find(i => i.id === dir.id) : null;
+    const dragging = this.delivDrag ?? null;
+
+    // ---- sidebar: status targets (drop a dragged ⠿ grip here) and projects
+    const count = f => all.filter(i => f === "active" ? i.status !== "done" : f.startsWith("project:") ? i.project === f.slice(8) : i.status === f).length;
+    const side = (id, title, f, statusTarget) => {
+      const on = !dir && filter === f, over = dragging && this.delivOver === f;
+      return h_flex().id(`dside-${id}`).px(10).py(6).gap(8).rounded(6).cursor_pointer().items_center()
+        .bg(over ? t.accent : on ? t.selected : "#00000000").when(!on && !over, e => e.hover(s => s.bg(t.hover)))
+        .when(Boolean(dragging) && statusTarget, e => e.border_1().border_color(over ? t.accent : t.border))
+        .child(div().size(8).rounded(4).flex_none().bg(statusTarget ? COLOR[f] ?? t.foreground : t.dim))
+        .child(text(title, 12).flex_1().truncate().text_color(over ? t.background : on ? t.foreground : t.muted))
+        .child(text(String(count(f)), 10.5, over ? t.background : t.dim))
+        .when(statusTarget, e => e
+          .on_mouse_move((_e, cx) => { if (this.delivDrag && this.delivOver !== f) { this.delivOver = f; cx.notify(); } })
+          .on_mouse_up("left", (_e, cx) => { const id = this.delivDrag; this.delivDrag = this.delivOver = null; if (id && f !== "active") this.setDelivery(id, f, cx); else cx.notify(); }))
+        .on_click((_e, cx) => { if (this.delivDrag) return; this.delivFilter = f; this.delivDir = null; this.delivSel = null; cx.notify(); });
+    };
+    const sidebar = v_flex().w(210).flex_none().h_full().p(10).gap(2).bg(t.surface).border_r_1().border_color(t.border)
+      .child(text("STATUS", 10, t.dim).px(10).pt(4).pb(4))
+      .child(side("active", "Active", "active", false))
+      .children(["ready", "live", "done"].map(s => side(s, WORDS[s], s, true)))
+      .child(text("PROJECTS", 10, t.dim).px(10).pt(14).pb(4))
+      .children(projects.filter(p => count(`project:${p}`)).map(p => side(`p-${p}`, p, `project:${p}`, false)))
+      .child(div().flex_1())
+      .child(text(dragging ? "Drop on Ready, Live or Done" : "Drag ⠿ onto a status · drop files anywhere to add", 10.5, dragging ? t.accent : t.dim).px(8).pb(4));
+
+    // ---- toolbar: back, breadcrumb, search
+    const crumbs = [["Deliverables", () => { this.delivDir = null; this.delivSel = null; }]];
+    if (dir && item) {
+      crumbs.push([item.title, () => { this.delivDir = { ...dir, path: dir.root }; this.loadListing(dir.root, cx); }]);
+      const rel = dir.path.slice(dir.root.length).split(/[\\/]/).filter(Boolean);
+      rel.forEach((part, k) => { const p = dir.root + "\\" + rel.slice(0, k + 1).join("\\"); crumbs.push([part, () => { this.delivDir = { ...dir, path: p }; this.loadListing(p, cx); }]); });
+    }
+    const up = () => {
+      if (!dir) return;
+      if (dir.path === dir.root) { this.delivDir = null; this.delivSel = null; return; }
+      const parent = dir.path.replace(/[\\/][^\\/]+$/, ""); this.delivDir = { ...dir, path: parent }; this.loadListing(parent, cx);
+    };
+    const toolbar = h_flex().flex_none().h(46).px(14).gap(10).items_center().bg(t.surface).border_b_1().border_color(t.border)
+      .child(div().id("dback").size(28).rounded(6).flex().items_center().justify_center().text_size(16)
+        .text_color(dir ? t.foreground : t.dim).when(Boolean(dir), e => e.cursor_pointer().hover(s => s.bg(t.hover))).tooltip("Up one level")
+        .on_click((_e, cx) => { up(); this.delivSel = null; cx.notify(); }).child("‹"))
+      .child(h_flex().flex_1().min_w(0).h(30).px(10).gap(6).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+        .children(crumbs.flatMap(([name, go], k) => [
+          ...(k ? [text("›", 12, t.dim)] : []),
+          div().id(`dcrumb-${k}`).px(4).rounded(4).cursor_pointer().text_size(12).truncate()
+            .text_color(k === crumbs.length - 1 ? t.foreground : t.muted).hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => { go(); this.delivSel = null; cx.notify(); }).child(name)])))
+      .child(h_flex().w(230).flex_none().items_center().gap(6)
+        .child(text("⌕", 13, t.dim))
+        .child(Input.new(this.delivSearch).h(30).px(8).flex_1().rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12)))
+      .child(this.button("deliv-close", "Close", () => closeOverlay(props().overlay)));
+
+    // ---- rows (deliverables at the top level, files inside a folder), filtered and sorted
+    let list;
+    if (!dir) {
+      list = all.filter(i => filter === "active" ? i.status !== "done" : filter.startsWith("project:") ? i.project === filter.slice(8) : i.status === filter)
+        .map(i => { const folder = i.dir ?? (isFolderPath(i.path) && i.exists); return { key: i.id, name: i.title, folder, kind: i.kind, type: typeOf(i.path || i.title, folder, i.kind),
+          created: i.created, mtime: i.updated, size: i.kind === "files" ? null : i.size, path: i.path, exists: i.exists, project: i.project || "", status: i.status, item: i }; });
+    } else {
+      const entries = this.delivListing?.path === dir.path ? this.delivListing.entries : null;
+      list = entries == null ? null : entries.map(en => ({ key: en.path, name: en.name, folder: en.dir, type: typeOf(en.name, en.dir), mtime: en.mtime, size: en.size, path: en.path, exists: true, entry: en }));
+    }
+    if (list && q) list = list.filter(r => r.name.toLowerCase().includes(q) || r.type.toLowerCase().includes(q) || (r.project ?? "").toLowerCase().includes(q));
+    if (list) {
+      const val = r => sort.key === "size" ? (r.size ?? -1) : ["mtime", "created"].includes(sort.key) ? (r[sort.key] ?? 0) : String(r[sort.key] ?? "").toLowerCase();
+      list = [...list].sort((a, b) => (dir ? (b.folder - a.folder) : 0) || (val(a) < val(b) ? -sort.dir : val(a) > val(b) ? sort.dir : 0) || (sort.key === "project" ? (b.created ?? 0) - (a.created ?? 0) : 0));
+    }
+    const col = (key, title, w) => h_flex().id(`dsort-${key}`).gap(4).items_center().cursor_pointer().hover(s => s.text_color(t.foreground))
+      .when(w === 0, e => e.flex_1()).when(w > 0, e => e.w(w).flex_none())
+      .text_color(sort.key === key ? t.foreground : t.dim)
+      .on_click((_e, cx) => { setShared("grove.deliverables.sort", { key, dir: sort.key === key ? -sort.dir : (["mtime", "created", "size"].includes(key) ? -1 : 1) }); cx.notify(); })
+      .child(title).when(sort.key === key, e => e.child(text(sort.dir > 0 ? "▲" : "▼", 8.5)));
+    const head = h_flex().flex_none().h(28).px(12).gap(10).items_center().border_b_1().border_color(t.border).text_size(10.5)
+      .child(div().w(16).flex_none()).child(col("name", "Name", 0))
+      .when(!dir, e => e.child(col("project", "Project", 120)).child(col("created", "Added", 62)).child(col("status", "Status", 62)))
+      .child(col("type", "Type", 130)).child(col("mtime", "Modified", 112)).child(col("size", "Size", 64));
+    const open = (r, cx) => {
+      if (r.item) { if (r.folder) { this.delivDir = { id: r.item.id, root: r.path, path: r.path }; this.delivSel = null; this.loadListing(r.path, cx); } }
+      else if (r.folder) { this.delivDir = { ...dir, path: r.path }; this.delivSel = null; this.loadListing(r.path, cx); }
+      else if (SAFE_OPEN.has(extOf(r.name))) openFile(r.path);
+    };
+    const rows = list == null ? [text(this.delivListError || "Loading…", 12, this.delivListError ? AMBER : t.dim).p(14)]
+      : !list.length ? [text(q ? `No items match “${q}”.` : dir ? "This folder is empty." : this.delivLoading ? "Loading…" : "Nothing here.", 12, t.dim).p(14)]
+      : list.map(r => {
+        const sel = this.delivSel?.key === r.key;
+        return h_flex().id(`drow-${r.key}`).h(30).px(12).gap(10).items_center().rounded(5)
+          .bg(sel ? t.selected : "#00000000").when(!sel, e => e.hover(s => s.bg(t.hover)))
+          .on_click((e, cx) => { if (this.delivDrag) return; this.delivMenu = null; if (e.click_count >= 2) open(r, cx); else this.delivSel = r; cx.notify(); })
+          .on_mouse_down("right", (e, cx) => { this.delivSel = r; this.delivMenu = { row: r, x: e.position.x, y: e.position.y }; cx.notify(); })
+          .when(Boolean(r.exists && r.path), e => e
+            .on_mouse_down("left", () => { if (!this.delivDrag) realDrag(r.path); }))   // helper waits for movement; a click just exits
+          .child(r.item
+            ? div().id(`dgrip-${r.key}`).w(16).flex_none().text_size(13).text_color(t.dim).cursor_grab().hover(s => s.text_color(t.foreground)).tooltip("Drag onto Ready, Live or Done")
+                .on_mouse_down("left", (_e, cx) => { this.delivDrag = r.key; this.delivOver = null; cx.stop_propagation(); cx.notify(); }).child("⠿")
+            : div().w(16).flex_none())
+          .child(h_flex().id(`dname-${r.key}`).flex_1().min_w(0).gap(8).items_center()
+            .tooltip(tip(r.item && !r.folder && extOf(r.path) ? `${r.name} (${leaf(r.path)})` : r.name, r.type, size(r.size), when(r.mtime), r.path))
+            .child(icon(r.item ? r.path || r.name : r.name, r.folder, r.kind))
+            .child(text(r.name, 12.5).min_w(0).truncate().when(!r.exists && r.kind !== "deploy", e => e.text_color(t.dim)))
+            .when(Boolean(r.item && !r.folder && extOf(r.path)), e => e.child(text(leaf(r.path), 11, t.dim).flex_none()))
+            .child(div().flex_1()))
+          .when(!dir, e => e
+            .child(text(r.project, 11.5, t.muted).w(120).flex_none().truncate())
+            .child(text(r.created ? `${MONTHS[new Date(r.created * 1000).getMonth()]} ${new Date(r.created * 1000).getDate()}` : "", 11, t.dim).w(62).flex_none())
+            .child(h_flex().w(62).flex_none().child(div().px(7).py(1).rounded(8).text_size(10.5).font_semibold().text_color(COLOR[r.status]).border_1().border_color(COLOR[r.status]).child(WORDS[r.status]))))
+          .child(text(r.type, 11, t.muted).w(130).flex_none().truncate())
+          .child(text(when(r.mtime), 11, t.dim).w(112).flex_none())
+          .child(text(r.folder ? "" : size(r.size), 11, t.dim).w(64).flex_none());
+      });
+
+    // ---- status bar
+    const files = (list ?? []).filter(r => !r.folder && r.size != null);
+    const status = h_flex().flex_none().h(26).px(14).gap(16).items_center().border_t_1().border_color(t.border).text_size(10.5).text_color(t.dim)
+      .child(`${(list ?? []).length} item${(list ?? []).length === 1 ? "" : "s"}`)
+      .when(Boolean(this.delivSel), e => e.child(`1 selected${this.delivSel?.size != null && !this.delivSel.folder ? ` · ${size(this.delivSel.size)}` : ""}`))
+      .when(files.length > 0, e => e.child(`${size(files.reduce((a, r) => a + r.size, 0))} in files`))
+      .child(div().flex_1()).child(dir ? dir.path : "");
+
+    // ---- add form for dropped files
+    const drop = this.delivDrop;
+    const addForm = drop && v_flex().flex_none().m(10).p(12).gap(8).rounded(8).bg(t.raised).border_1().border_color(t.accent)
+      .child(text(drop.length === 1 ? `Add “${drop[0].split(/[\\/]/).pop()}” as a deliverable` : `Add ${drop.length} dropped items as deliverables`, 12.5).font_semibold())
+      .when(drop.length === 1, e => e.child(Input.new(this.delivTitle).h(32).px(10).w_full().rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12)))
+      .child(h_flex().gap(6).flex_wrap().child(text("Project", 11, t.dim).mr(4))
+        .children(projects.map(p => div().id(`dproj-${p}`).px(8).py(3).rounded(10).cursor_pointer().text_size(11)
+          .bg(this.delivProject === p ? t.accent : t.surface).text_color(this.delivProject === p ? t.background : t.muted)
+          .border_1().border_color(t.border).on_click((_e, cx) => { this.delivProject = p; cx.notify(); }).child(p))))
+      .child(h_flex().gap(8).justify_end()
+        .child(this.button("ddrop-cancel", "Cancel", () => { this.delivDrop = null; }))
+        .child(this.button("ddrop-add", "Add as Ready", () => this.addDropped(cx), true)));
+
+    // ---- details pane
+    const sel = this.delivSel;
+    const link = (id, title, fn) => div().id(id).px(10).py(5).rounded(6).cursor_pointer().text_size(11.5).text_color(t.foreground)
+      .border_1().border_color(t.border).hover(s => s.bg(t.hover)).on_click(fn).child(title);
+    const fact = (k, v) => h_flex().gap(8).child(text(k, 11, t.dim).w(70).flex_none()).child(text(v, 11, t.foreground).flex_1().min_w(0));
+    const details = v_flex().w(260).flex_none().h_full().p(16).gap(10).bg(t.surface).border_l_1().border_color(t.border)
+      .when(!sel, e => e.child(text(dir ? "Select a file to see its details. Drag a row into FileZilla or a folder to copy it; right-click for more." : "Select a deliverable. Double-click a folder to open it. Drag a row into FileZilla or a folder to copy it; right-click for more.", 11.5, t.dim)))
+      .when(Boolean(sel), e => e
+        .child(h_flex().gap(8).items_center().child(icon(sel.name, sel.folder, sel.kind)).child(text(sel.name, 13.5).font_semibold().flex_1().min_w(0)))
+        .when(Boolean(sel.item), e2 => e2.child(div().id("dpill").px(10).py(4).rounded(10).cursor_pointer().text_size(11).font_semibold().text_color(COLOR[sel.item.status])
+          .border_1().border_color(COLOR[sel.item.status]).hover(s => s.opacity(0.8)).tooltip(`Click to mark as ${NEXT[sel.item.status]}`)
+          .on_click((_e, cx) => this.setDelivery(sel.item.id, NEXT[sel.item.status], cx)).child(WORDS[sel.item.status])))
+        .child(fact("Type", sel.type))
+        .when(!sel.folder && sel.size != null, e2 => e2.child(fact("Size", `${size(sel.size)}${sel.size >= 1e3 ? ` (${sel.size.toLocaleString()} bytes)` : ""}`)))
+        .when(Boolean(sel.mtime), e2 => e2.child(fact(sel.item ? "Updated" : "Modified", when(sel.mtime))))
+        .when(Boolean(sel.project), e2 => e2.child(fact("Project", sel.project)))
+        .when(Boolean(sel.path), e2 => e2.child(fact("Location", sel.exists ? sel.path : `missing · ${sel.path}`)))
+        .when(Boolean(sel.item?.note), e2 => e2.child(v_flex().id("dnote").flex_1().min_h(0).overflow_y_scrollbar().pt(4).child(text(sel.item.note, 11.5, t.muted))))
+        .child(h_flex().gap(6).flex_wrap()
+          .when(Boolean(sel.path), e2 => e2.child(link("dcopy", this.copied === sel.path ? "Copied ✓" : "Copy path", (_e, cx) => { cx.write_to_clipboard(sel.path); this.copied = sel.path; cx.notify(); })))
+          .when(Boolean(sel.exists && sel.path), e2 => e2.child(link("ddragout", "⇱ Drag out…", () => dragOut(sel.path))).child(link("dreveal", "Show in Explorer", () => reveal(sel.path))))));
+
+    // ---- right-click menu
+    const m = this.delivMenu;
+    const mi = (id, title, fn, enabled = true) => div().id(`dmenu-${id}`).px(12).py(6).rounded(5).text_size(12)
+      .text_color(enabled ? t.foreground : t.dim).when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)))
+      .on_click((_e, cx) => { if (!enabled) return; this.delivMenu = null; fn(cx); cx.notify(); }).child(title);
+    const menu = m && v_flex().id("dmenu").absolute().left(Math.min(m.x, 1480 - 250)).top(Math.min(m.y, 820 - 280)).w(220).p(4).gap(1)
+      .rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+      .on_mouse_down_out((_e, cx) => { this.delivMenu = null; cx.notify(); })
+      .child(mi("open", m.row.folder ? "Open" : SAFE_OPEN.has(extOf(m.row.name)) ? "Open with default app" : "Open (not for this file type)", cx => open(m.row, cx),
+        m.row.folder || SAFE_OPEN.has(extOf(m.row.name))))
+      .when(Boolean(m.row.exists && m.row.path), e => e.child(mi("dragout", "Drag out to FileZilla or a folder…", () => dragOut(m.row.path))).child(mi("reveal", "Show in Explorer", () => reveal(m.row.path))))
+      .when(Boolean(m.row.path), e => e.child(mi("copy", "Copy path", cx => cx.write_to_clipboard(m.row.path))))
+      .child(mi("copyname", "Copy name", cx => cx.write_to_clipboard(m.row.name)))
+      .when(Boolean(m.row.item), e => e.child(div().h(1).my(3).bg(t.border))
+        .children(["ready", "live", "done"].filter(s => s !== m.row.status).map(s => mi(`mark-${s}`, `Mark as ${WORDS[s]}`, cx => this.setDelivery(m.row.item.id, s, cx)))));
+
+    return v_flex().relative().size_full().bg(t.popover).text_color(t.foreground)
+      .when(Boolean(dragging), e => e.cursor_grabbing())
+      .on_mouse_up("left", (_e, cx) => { if (this.delivDrag) { this.delivDrag = this.delivOver = null; cx.notify(); } })
+      .on_drop((ev, cx) => this.startDrop(ev.paths, cx))
+      .child(toolbar)
+      .child(h_flex().flex_1().min_h(0)
+        .child(sidebar)
+        .child(v_flex().flex_1().min_w(0).h_full()
+          .when(Boolean(addForm), e => e.child(addForm))
+          .when(Boolean(this.delivError), e => e.child(text(this.delivError, 11, AMBER).px(14).pt(6)))
+          .child(head)
+          .child(v_flex().id("dlist").flex_1().min_h(0).p(4).overflow_y_scrollbar().children(rows))
+          .child(status))
+        .child(details))
+      .when(Boolean(menu), e => e.child(menu));
+  }
+
+  loadListing(path, cx) {
+    this.delivListError = "";
+    cx.spawn(async cx => {
+      try { this.delivListing = await this.api(["deliver", "ls", "--path", path]); } catch (e) { this.delivListError = String(e.message); }
+      cx.notify();
+    });
+  }
+
+  startDrop(paths, cx) {
+    if (!paths?.length) return;
+    this.delivDrop = paths;
+    this.delivTitle = InputState.new({ value: paths[0].split(/[\\/]/).pop(), placeholder: "Deliverable title" });
+    this.delivProject = this.delivFilter?.startsWith("project:") ? this.delivFilter.slice(8) : (this.delivProject ?? "");
+    cx.notify();
+  }
+
+  addDropped(cx) {
+    const paths = this.delivDrop ?? [];
+    const single = (this.delivTitle?.value() ?? "").trim();
+    cx.spawn(async cx => {
+      try {
+        for (const p of paths) {
+          const title = paths.length === 1 && single ? single : p.split(/[\\/]/).pop();
+          const kind = /\.[A-Za-z0-9]{1,5}$/.test(p) ? "package" : "files";
+          await this.api(["deliver", "add", "--title", title, "--path", p, "--project", this.delivProject || "", "--kind", kind, "--status", "ready"]);
+        }
+        this.delivDrop = null; this.delivError = "";
+      } catch (e) { this.delivError = String(e.message); }
+      this.loadDeliverables(cx);
+    });
   }
 
   openChats() { openOverlay({ mod: "grove", kind: "dialog", width: 700, height: 580, props: { view: "chat-browser" } }); }
@@ -467,11 +931,13 @@ export default class Grove extends View {
       const chats = live();
       const list = l.chats.map(c => (chats.find(x => x.address === c.address) ?? chats.find(x => chatTitle(x) === c.title))?.address).filter(Boolean);
       closeOverlay(props().overlay);
-      if (list.length) openSplit([...new Set(list)], l.preset);
+      if (list.length) { openSplit([...new Set(list)], l.preset, true); if (l.pinIt) pinLayout(true); }
     };
     const rows = saved.map(l => h_flex().id(`layout-${l.name}`).gap(8).items_center().px(10).py(8).rounded(7).cursor_pointer().hover(s => s.bg(t.raised)).on_click(restore(l))
       .child(v_flex().flex_1().min_w(0).gap(2).child(text(l.name, 12.5).font_semibold().truncate())
         .child(text(`${l.chats.length} chat${l.chats.length === 1 ? "" : "s"} · ${(PRESETS.find(p => p[0] === l.preset) ?? [l.preset, l.preset])[1]}`, 10.5, t.dim)))
+      .child(div().id(`layout-pin-${l.name}`).px(6).text_size(11).text_color(t.dim).hover(s => s.text_color(GREEN)).cursor_pointer().tooltip("Open and pin this layout")
+        .on_click(() => restore({ ...l, pinIt: true })()).child("pin"))
       .child(div().id(`layout-del-${l.name}`).px(6).text_size(14).text_color(t.dim).hover(s => s.text_color(AMBER)).cursor_pointer().tooltip("Delete")
         .on_click((_e, cx) => { setShared(LAYOUTS, saved.filter(x => x !== l)); cx.notify(); }).child("×")));
     return v_flex().size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
@@ -485,14 +951,14 @@ export default class Grove extends View {
   openStats() {
     const stale = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Statistics");   // an older Statistics tab is replaced by the window
     if (stale) try { run("tab.close", { id: stale.id }); } catch {}
-    openOverlay({ mod: "grove", kind: "dialog", width: 1120, height: 800, props: { view: "stats" } });
+    openOverlay({ mod: "grove", kind: "dialog", width: 1180, height: 840, props: { view: "stats" } });
   }
 
   loadStats(cx) {
     this.statsLoading = true; this.statsError = "";
     cx.spawn(async cx => {
       try { this.stats = await this.api(["stats"]); } catch (e) { this.statsError = String(e.message); }
-      this.statsLoading = false; cx.notify();
+      this.statsLoading = false; this.statsIn = false; this.statsT = 0; this.dlgLine = 0; cx.notify(); this.statsAnimate(cx); this.statsType(cx);
     });
   }
 
@@ -500,63 +966,250 @@ export default class Grove extends View {
     const t = theme();
     if (!this.stats && !this.statsLoading && !this.statsError) this.loadStats(cx);
     const d = this.stats;
-    const fmt = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
-    const tile = (title, value, note) => v_flex().flex_1().gap(4).p(14).rounded(10).bg(t.surface).border_1().border_color(t.border)
-      .child(text(title, 11, t.dim)).child(text(value, 24).font_semibold()).child(text(note ?? "", 10.5, t.dim));
-    const head = v_flex().gap(4).child(text("Statistics", 25).font_semibold())
-      .child(text("Last 30 days of Codex and Claude work, read from your own session history. Tokens are new input plus output (cache reads excluded).", 12, t.dim));
-    if (!d) return v_flex().size_full().p(24).gap(18).bg(t.background).text_color(t.foreground).child(head)
-      .child(text(this.statsError || "Reading session history… the first run takes about a minute, then it is cached.", 12, this.statsError ? AMBER : t.dim));
+    const FONT = "VT323", K = 1.3;   // VT323 runs small; scale every size up
+    const NIGHT = "#0B1220", NAVY = "#17284A", NAVY2 = "#20375F", MID = "#4A6FA8", EDGE = "#F1EEDC", GOLDT = "#F8D85A", SKY = "#9FD3FF", HPC = "#62E46E", BELLY = "#F5A742", WHITE = "#FFFFFF", DIM = "#7F93B8";
+    const fmt = n => n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n));
+    const ease = x => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
+    const grow = ease(this.statsT ?? 0);
+    const tx = (v, size = 14, color = WHITE) => div().font_family(FONT).text_size(Math.round(size * K)).text_color(color).child(String(v).replace(/[éèê]/g, "e").replace(/[ÉÈ]/g, "E"));   // VT323 has no accents
+    // The game's menu window: light outer edge, blue rim, navy fill.
+    const frame = (body, pad = 14) => v_flex().min_w(0).p(3).rounded(14).bg(EDGE)
+      .child(v_flex().flex_1().min_w(0).min_h(0).p(2).rounded(11).bg(MID).child(v_flex().flex_1().min_w(0).min_h(0).p(pad).gap(10).rounded(9).bg(NAVY).child(body)));
+    const cursor = (on, color = GOLDT) => div().w(14).flex_none().font_family(FONT).text_size(13).text_color(color).when(on, e => e.frames(["▶", " "], 420)).when(!on, e => e.child(" "));
+    const bar = (id, pct, color, h = 8) => div().id(id).h(h).w_full().bg("#0A1426").border_1().border_color("#34507F")
+      .child(div().h_full().bg(color).transition("width", 900).w(`${this.statsIn ? Math.max(0, Math.min(100, pct)) : 0}%`));
+    const lib = this.data?.companionLibrary?.species ?? shared(DATA)?.companionLibrary?.species ?? [];
+    const sp = id => lib.find(x => x.id === id);
+    const portrait = (id, size, mood = "Normal") => {
+      const s = sp(id), f = (s?.portraits ?? []).find(p => p.name === mood) ?? (s?.portraits ?? []).find(p => p.name === "Normal") ?? (s?.portraits ?? [])[0];
+      return div().p(2).rounded(6).bg(EDGE).flex_none().child(div().size(size).rounded(4).overflow_hidden().bg("#0A1426")
+        .child(f ? image(f.file).size(size) : div().size_full().flex().items_center().justify_center().font_family(FONT).text_size(size / 2).text_color(SKY).child("?")));
+    };
+    const SECTIONS = [["team", "Team", "Grove Base"], ["roster", "Roster", "Explorer Camp"], ["map", "Dungeon Map", "Ledger Woods"], ["dungeons", "Dungeons", "Project Caverns"], ["jobs", "Job List", "Job Board"], ["badges", "Badges", "Badge Hall"]];
+    const tab = this.statsTab ?? props()?.tab ?? "team";
+    const leader = shared(PET) ?? "treecko";
+    const leaderName = sp(leader)?.name ?? "Partner";
+
+    const top = h_flex().items_center().gap(12)
+      .child(frame(h_flex().items_center().gap(12)
+        .child(tx("TEAM GROVE", 22, WHITE)).child(tx("explorer report", 13, SKY)), 10))
+      .child(div().flex_1())
+      .child(this.button("stats-refresh", this.statsLoading ? "Reading…" : "↻ Refresh", (_e, cx) => { if (!this.statsLoading) this.loadStats(cx); }))
+      .child(this.button("stats-close", "Close", () => closeOverlay(props().overlay), true));
+    const root = inner => v_flex().relative().size_full().min_h(0).p(16).gap(12).bg(NIGHT).font_family(FONT).text_color(WHITE).child(top).child(inner);
+    if (!d) return root(frame(tx(this.statsError || "Reading the adventure log… the first run takes about a minute.", 15, this.statsError ? AMBER : SKY)));
+
+    // ---- numbers
     const perDay = d.days.map((_, i) => d.accounts.reduce((n, a) => n + a.daily[i], 0));
-    const total = perDay.reduce((n, x) => n + x, 0), max = Math.max(1, ...perDay);
-    const best = perDay.indexOf(Math.max(...perDay));
-    const CHART = 150, WEEK = 70;
-    const bars = d.days.map((day, i) => v_flex().id(`stat-day-${i}`).flex_1().h(CHART).justify_end()
-      .tooltip(`${day}: ${fmt(perDay[i])} tokens` + d.accounts.filter(a => a.daily[i]).map(a => ` · ${a.name} ${fmt(a.daily[i])}`).join(""))
-      .children(d.accounts.map(a => div().w_full().h(Math.max(a.daily[i] ? 1 : 0, a.daily[i] / max * CHART)).bg(ACCOUNT_COLOR[a.id] ?? GREEN))));
-    const labels = h_flex().gap(0).children(d.days.map((day, i) => div().flex_1().text_size(9).text_color(t.dim).child(i % 5 === 0 ? day.slice(5) : "")));
-    const legend = h_flex().gap(14).children(d.accounts.map(a => h_flex().gap(6).items_center()
-      .child(div().size(9).rounded(2).bg(ACCOUNT_COLOR[a.id] ?? GREEN)).child(text(`${a.name} · ${fmt(a.daily.reduce((n, x) => n + x, 0))}`, 11, t.muted))));
-    const topMax = Math.max(1, ...d.projects.map(p => p.tokens));
-    const rows = d.projects.map(p => h_flex().gap(10).items_center()
-      .child(text(p.name, 12).w(250).truncate())
-      .child(div().flex_1().h(10).rounded(5).bg(t.input).child(div().h(10).rounded(5).bg(GREEN).w(`${Math.max(2, p.tokens / topMax * 100)}%`)))
-      .child(text(fmt(p.tokens), 11.5, t.muted).w(56))
-      .child(text(`${p.sessions} chat${p.sessions === 1 ? "" : "s"}`, 11, t.dim).w(64)));
-    const share = total ? Math.round(d.automated.tokens / Math.max(1, d.yours.tokens + d.automated.tokens) * 100) : 0;
-    return v_flex().size_full().min_h(0).p(24).gap(18).bg(t.background).text_color(t.foreground)
-      .child(h_flex().items_center().child(div().flex_1().child(head))
-        .child(h_flex().gap(8).child(this.button("stats-refresh", this.statsLoading ? "Reading…" : "Refresh", (_e, cx) => { if (!this.statsLoading) this.loadStats(cx); }))
-          .child(this.button("stats-close", "Close", () => closeOverlay(props().overlay), true))))
-      .child(v_flex().id("grove-stats-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(20)
+    const total = perDay.reduce((n, x) => n + x, 0), maxDay = Math.max(1, ...perDay);
+    const active = perDay.map(x => x > 0);
+    let best = 0, run = 0; active.forEach(on => { run = on ? run + 1 : 0; best = Math.max(best, run); });
+    let streak = 0; for (let i = active.length - 1; i >= 0; i--) { if (active[i]) streak++; else if (i < active.length - 1) break; }
+    const activeDays = active.filter(Boolean).length;
+    const hours = (d.workMinutes ?? []).reduce((n, x) => n + x, 0) / 60;
+    const deepest = perDay.indexOf(Math.max(...perDay));
+    const RANKS = [["Normal", 0, "#C9D2E3"], ["Bronze", 2e6, "#D99A5B"], ["Silver", 10e6, "#E3E8F0"], ["Gold", 25e6, GOLDT], ["Diamond", 50e6, "#A6EEF9"],
+      ["Super", 100e6, "#F79BBE"], ["Ultra", 200e6, "#CBA6FF"], ["Hyper", 400e6, "#FF9573"], ["Master", 800e6, WHITE]];
+    const ri = RANKS.reduce((k, r, i) => total >= r[1] ? i : k, 0), rank = RANKS[ri], next = RANKS[ri + 1];
+    const MEMBER = { "claude-pro": leader, "codex-a": "pikachu", "codex-b": "eevee" };
+    const snapAcc = id => (this.data?.accounts ?? shared(DATA)?.accounts ?? []).find(a => a.id === id);
+    const left = (a, minutes) => { const w = (a?.windows ?? []).find(x => x.minutes === minutes); return w ? 100 - w.used : null; };
+    const projPet = name => (this.data?.projects ?? shared(DATA)?.projects ?? []).find(p => p.name === name)?.pokemon;
+    const level = tok => Math.min(100, 1 + Math.floor(Math.sqrt(tok / 2e5)));
+    const day = i => { const [y, m, dd] = (d.days[i] ?? "").split("-"); return d.days[i] ? `${["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][+m - 1]} ${+dd}` : ""; };
+    const chats = d.chats ?? [];
+    const BADGES = [
+      ["First Steps", "Any adventure in 30 days", total > 0, "✦"], ["Full Team", "All three accounts explored", d.accounts.every(a => a.daily.some(x => x > 0)), "♣"],
+      ["Steady Hands", "Active on 20 of 30 days", activeDays >= 20, "◆"], ["Week Streak", "7 floors in a row", best >= 7, "✸"],
+      ["Marathon", "One chat ran 2 hours", chats.some(c => c.minutes >= 120), "⌛"], ["Big Haul", "20M points on one floor", Math.max(...perDay) >= 20e6, "♦"],
+      ["Cartographer", "4 or more dungeons", d.projects.length >= 4, "⌖"], ["Helper Team", "10 helper runs", d.automated.sessions >= 10, "⚙"],
+      ["Centurion", "100M points", total >= 100e6, "♛"], ["Hard Worker", "50 hours adventuring", hours >= 50, "⚒"],
+      ["Gold Team", "Reach Gold rank", ri >= 3, "★"], ["Master Rank", "Reach Master rank", ri >= 8, "✪"]];
+    const earned = BADGES.filter(b => b[2]).length;
+
+    // ---- partner dialogue, per section
+    const low = d.accounts.map(a => [a, left(snapAcc(a.id), 300)]).find(([, hp]) => hp != null && hp < 25);
+    const topProj = d.projects[0], topJob = chats[0], nextBadge = BADGES.find(b => !b[2]);
+    const ROLES = this.data?.roles ?? shared(DATA)?.roles ?? [];
+    const holders = Object.entries(roleHolders(ROLES, live()));
+    const holderOf = r => live().find(c => holders.some(([a, x]) => x === r && a === c.address));
+    const open = ROLES.filter(r => !holderOf(r));
+    const LINES = {
+      roster: [["Happy", `This is our camp. ${ROLES.length} explorers, each with their own job.`],
+        open.length ? ["Worried", `Nobody is covering ${open.map(r => r.title).join(" and ")} right now.`] : ["Determined", "Every job has someone on it!"],
+        ["Normal", "Hover a member in the agents list to see their jobs there too."]],
+      team: [["Happy", `Team Grove's report is in! We're ${rank[0]} Rank with ${fmt(total)} exploration points.`],
+        next ? ["Determined", `Only ${fmt(next[1] - total)} more points until ${next[0]} Rank. We can do it!`] : ["Joyous", "We've reached the very top rank. Incredible!"],
+        low ? ["Worried", `${low[0].name}'s HP is down to ${low[1]}… maybe give it a rest for a bit.`] : ["Normal", "Everyone's HP looks good. Ready for the next expedition!"]],
+      map: [["Inspired", `We explored ${activeDays} of the last ${d.days.length} floors. Each room on the map is one day.`],
+        ["Surprised", `Our deepest floor was ${day(deepest)}: ${fmt(perDay[deepest])} points in one day!`],
+        streak > 1 ? ["Determined", `${streak} floors cleared in a row. Let's not break the streak!`] : ["Normal", `Our longest run was ${best} floors in a row.`]],
+      dungeons: topProj ? [["Happy", `${topProj.name} took the most effort: ${fmt(topProj.tokens)} points over ${topProj.sessions} visits.`],
+        ["Inspired", `We've charted ${d.projects.length} dungeons this month.`]] : [["Normal", "No dungeons explored yet this month."]],
+      jobs: topJob ? [["Surprised", `Our biggest job was “${topJob.title}”. Reward: ${fmt(topJob.tokens)} points!`],
+        ["Normal", `It took ${topJob.minutes} minutes for ${topJob.project}.`]] : [["Normal", "The job board is empty for now."]],
+      badges: [["Joyous", `We've earned ${earned} of ${BADGES.length} badges!`],
+        nextBadge ? ["Determined", `Next up: ${nextBadge[0]}. ${nextBadge[1]}.`] : ["Joyous", "Every badge collected. We're legends!"]],
+    };
+    const lines = LINES[tab] ?? LINES.team;
+    const li = Math.min(this.dlgLine ?? 0, lines.length - 1), [mood, said] = lines[li];
+    const shown = said.slice(0, this.dlgChars ?? said.length), typing = shown.length < said.length;
+    const dialogue = div().id("pmd-dialogue").cursor_pointer()
+      .on_click((_e, cx) => { if (typing) this.dlgChars = said.length; else { this.dlgLine = (li + 1) % lines.length; this.statsType(cx); } cx.notify(); })
+      .child(frame(h_flex().gap(14).items_start()
+        .child(portrait(leader, 76, mood))
+        .child(v_flex().flex_1().min_w(0).gap(6).h(80)
+          .child(tx(`${leaderName}:`, 15, GOLDT))
+          .child(tx(shown, 17, WHITE)))
+        .child(v_flex().h(80).justify_end().child(typing ? div() : div().font_family(FONT).text_size(14).text_color(GOLDT).frames(["▼", " "], 380))), 12));
+
+    // ---- side menu
+    const menu = v_flex().w(210).flex_none().child(frame(v_flex().gap(2).children(SECTIONS.map(([id, title]) =>
+      h_flex().id(`pmd-menu-${id}`).gap(6).py(7).px(4).rounded(5).items_center().cursor_pointer()
+        .when(tab === id, e => e.bg(NAVY2)).when(tab !== id, e => e.hover(s => s.bg(NAVY2)))
+        .on_click((_e, cx) => this.floorTo(id, cx))
+        .child(cursor(tab === id)).child(tx(title, 16, tab === id ? GOLDT : WHITE))))
+      .child(div().h(1).my(6).bg(MID))
+      .child(tx(`Rank`, 12, SKY)).child(tx(rank[0], 20, rank[2]))
+      .child(bar("pmd-rank", next ? (total - rank[1]) / (next[1] - rank[1]) * 100 : 100, rank[2], 7))
+      .child(tx(next ? `${fmt(next[1] - total)} to ${next[0]}` : "Top rank", 11, SKY)), 12));
+
+    // ---- sections
+    const statLine = (k, v, c = WHITE) => h_flex().justify_between().child(tx(k, 14, SKY)).child(tx(v, 14, c));
+    let body;
+    if (tab === "team") {
+      body = v_flex().gap(12)
+        .children(d.accounts.map(a => {
+          const sum = a.daily.reduce((n, x) => n + x, 0), s = snapAcc(a.id), hp = left(s, 300), belly = left(s, 10080);
+          const mood = hp != null && hp < 25 ? "Pain" : belly != null && belly < 25 ? "Sigh" : sum > 20e6 ? "Joyous" : "Normal";
+          return frame(h_flex().gap(16).items_center()
+            .child(portrait(MEMBER[a.id] ?? "burmy", 64, mood))
+            .child(v_flex().w(190).flex_none().gap(2).child(tx(a.name, 19, WHITE)).child(tx(`${sp(MEMBER[a.id])?.name ?? "Explorer"}  Lv. ${level(sum)}`, 14, SKY)))
+            .child(v_flex().flex_1().min_w(0).gap(7)
+              .child(h_flex().gap(10).items_center().child(tx("HP", 14, HPC).w(46)).child(div().flex_1().child(bar(`hp-${a.id}`, hp ?? 0, (hp ?? 0) < 25 ? RED : HPC))).child(tx(hp == null ? "??" : `${Math.round((hp) * grow)}/100`, 14).w(70)))
+              .child(h_flex().gap(10).items_center().child(tx("Belly", 14, BELLY).w(46)).child(div().flex_1().child(bar(`belly-${a.id}`, belly ?? 0, BELLY))).child(tx(belly == null ? "??" : `${Math.round(belly * grow)}/100`, 14).w(70))))
+            .child(v_flex().w(120).flex_none().items_end().child(tx(fmt(sum * grow), 20, GOLDT)).child(tx("points", 12, SKY))), 12);
+        }))
         .child(h_flex().gap(12)
-          .child(tile("Tokens", fmt(total), "all accounts"))
-          .child(tile("Chats", String(d.yours.sessions + d.automated.sessions), `${d.automated.sessions} automated`))
-          .child(tile("Working time", `${((d.workMinutes ?? []).reduce((n, x) => n + x, 0) / 60).toFixed(1)} h`, "agents running turns"))
-          .child(tile("Busiest day", fmt(perDay[best]), d.days[best]?.slice(5) ?? ""))
-          .child(tile("Automated share", `${share}%`, "of tokens (reviews, notes)")))
-        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
-          .child(h_flex().items_center().child(text("Tokens per day", 13).font_semibold().flex_1()).child(legend))
-          .child(h_flex().gap(3).items_end().h(CHART).children(bars)).child(labels))
-        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
-          .child(h_flex().items_center().child(text("Weekly limit used (peak each day)", 13).font_semibold().flex_1())
-            .child(h_flex().gap(14).children((d.weekly ?? []).map(a => h_flex().gap(6).items_center().child(div().size(9).rounded(2).bg(ACCOUNT_COLOR[a.id] ?? GREEN)).child(text(a.name, 11, t.muted))))))
-          .child(h_flex().gap(3).items_end().h(WEEK).children(d.days.map((day, i) => h_flex().id(`stat-week-${i}`).flex_1().h(WEEK).items_end().gap(1).tooltip(`${day}: ` + (d.weekly ?? []).filter(a => a.values[i] != null).map(a => `${a.name} ${Math.round(a.values[i])}%`).join(" · "))
-            .children((d.weekly ?? []).map(a => div().flex_1().h(a.values[i] == null ? 0 : Math.max(1, a.values[i] / 100 * WEEK)).bg(ACCOUNT_COLOR[a.id] ?? GREEN).opacity(0.85)))))))
-        .child(v_flex().gap(10).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
-          .child(text("Where the tokens went", 13).font_semibold()).children(rows.length ? rows : [text("No activity in this period.", 12, t.dim)]))
-        .child(v_flex().gap(8).p(16).rounded(10).bg(t.surface).border_1().border_color(t.border)
-          .child(text("Biggest chats", 13).font_semibold())
-          .children((d.chats ?? []).map(c => h_flex().gap(10).items_center()
-            .child(text(c.title, 12).flex_1().truncate()).child(text(c.project, 11, t.dim).w(190).truncate())
-            .child(text(`${c.minutes} min`, 11, t.dim).w(60)).child(text(fmt(c.tokens), 11.5, t.muted).w(56))))));
+          .child(div().flex_1().child(frame(v_flex().gap(4).child(statLine("Floors cleared", `${Math.round(activeDays * grow)}/${d.days.length}`)).child(statLine("Current streak", `${streak}`, GOLDT)).child(statLine("Best streak", `${best}`)))))
+          .child(div().flex_1().child(frame(v_flex().gap(4).child(statLine("Time adventuring", `${(hours * grow).toFixed(1)} h`)).child(statLine("Helper runs", `${d.automated.sessions}`)).child(statLine("Badges", `${earned}/${BADGES.length}`, GOLDT))))))
+        .child(tx("HP is what's left of each 5-hour limit. Belly is what's left of the weekly limit.", 12, DIM));
+    } else if (tab === "roster") {
+      body = v_flex().gap(12).children(ROLES.map(r => {
+        const c = holderOf(r), st = c ? chatState(c) : null, pet = rolePet(r);
+        const accName = c ? ((this.data?.accounts ?? shared(DATA)?.accounts ?? []).find(a => a.id === label(c, "account"))?.name ?? "") : "";
+        return frame(h_flex().w_full().min_w(0).gap(16).items_start()
+          .child(portrait(pet, 64, !c ? "Sigh" : st === "working" ? "Determined" : st === "blocked" || st === "error" ? "Worried" : "Happy"))
+          .child(v_flex().w(250).flex_none().gap(3)
+            .child(tx(sp(pet)?.name ?? pet, 19, WHITE)).child(tx(r.title, 15, GOLDT))
+            .child(tx(c ? `${STATE_LABEL[st] ?? st} · ${accName || r.account || ""}` : "No chat on this job", 13, c ? (st === "working" ? HPC : SKY) : BELLY))
+            .when(Boolean(c), e => e.child(tx(`Now: ${chatTitle(c)}`, 12, DIM).truncate())))
+          .child(v_flex().flex_1().min_w(0).gap(4).children(r.responsibilities.map(x => h_flex().gap(6).min_w(0).child(tx("▸", 13, GOLDT).flex_none()).child(tx(x, 14, WHITE).flex_1().min_w(0))))), 12);
+      }));
+    } else if (tab === "map") {
+      const COLS = 6, CW = 124, CH = 92, n = d.days.length;
+      const pos = i => { const r = Math.floor(i / COLS), c = r % 2 ? COLS - 1 - (i % COLS) : i % COLS; return [c * CW + CW / 2, r * CH + CH / 2]; };
+      const rooms = [], halls = [];
+      for (let i = 0; i < n - 1; i++) {
+        const [x1, y1] = pos(i), [x2, y2] = pos(i + 1);
+        halls.push(y1 === y2 ? div().absolute().left(Math.min(x1, x2)).top(y1 - 3).w(Math.abs(x2 - x1)).h(6).bg("#2B3F63")
+          : div().absolute().left(x1 - 3).top(Math.min(y1, y2)).w(6).h(Math.abs(y2 - y1)).bg("#2B3F63"));
+      }
+      d.days.forEach((dayKey, i) => {
+        const [x, y] = pos(i), v = perDay[i], on = v > 0, today = i === n - 1;
+        const w = on ? 34 + 70 * Math.sqrt(v / maxDay) : 14, h = on ? Math.max(24, w * 0.68) : 14;
+        const lead = d.accounts.reduce((b, a) => (a.daily[i] > (b?.daily[i] ?? 0) ? a : b), null);
+        rooms.push(v_flex().id(`room-${i}`).absolute().left(x - w / 2).top(y - h / 2).w(w).h(h).rounded(on ? 3 : 7)
+          .bg(on ? "#2E4A78" : "#1A2A47").border_1().border_color(today ? GOLDT : on ? (ACCOUNT_COLOR[lead?.id] ?? SKY) : "#2B3F63")
+          .opacity(this.statsIn ? 1 : 0).transition("opacity", 160 + i * 45)
+          .items_center().justify_center()
+          .tooltip(`B${n - i}F · ${dayKey}\n${on ? fmt(v) + " points" : "No exploring"}` + d.accounts.filter(a => a.daily[i]).map(a => `\n${a.name} ${fmt(a.daily[i])}`).join("") + (i === deepest ? "\nDeepest floor ✦" : "") + (today ? "\nToday: the team is here" : ""))
+          .when(on && w > 40, e => e.child(tx(i === deepest ? "✦" : `B${n - i}F`, 11, i === deepest ? GOLDT : SKY)))
+          .when(today, e => e.child(h_flex().absolute().top(-24).gap(1).children(["codex-a", "codex-b", "claude-pro"].map(id => portrait(MEMBER[id], 18))))));
+      });
+      body = v_flex().gap(12)
+        .child(frame(v_flex().gap(8)
+          .child(h_flex().child(tx("Ledger Woods", 18, GOLDT)).child(div().flex_1()).child(tx(`B${n}F → B1F · one room per day`, 13, SKY)))
+          .child(div().relative().w(COLS * CW).h(Math.ceil(n / COLS) * CH).children([...halls, ...rooms]))
+          .child(h_flex().gap(18)
+            .child(tx("■ room size = points that day", 12, SKY)).child(tx("✦ deepest floor", 12, GOLDT)).child(tx("◻ gold edge = today", 12, GOLDT))
+            .children(d.accounts.map(a => tx(`■ ${a.name}`, 12, ACCOUNT_COLOR[a.id] ?? GREEN))))));
+    } else if (tab === "dungeons") {
+      const topT = Math.max(1, ...d.projects.map(p => p.tokens));
+      body = v_flex().gap(10).children(d.projects.length ? d.projects.map((p, k) => frame(h_flex().gap(14).items_center()
+        .child(portrait(projPet(p.name), 48, k === 0 ? "Determined" : "Normal"))
+        .child(v_flex().flex_1().min_w(0).gap(6)
+          .child(h_flex().gap(10).items_baseline().child(tx(p.name, 17, WHITE).truncate()).child(tx(projPet(p.name) ? `boss: ${sp(projPet(p.name))?.name ?? projPet(p.name)}` : "uncharted", 12, SKY)))
+          .child(bar(`dg-${k}`, p.tokens / topT * 100, k === 0 ? GOLDT : SKY, 9)))
+        .child(v_flex().w(140).flex_none().items_end().child(tx(fmt(p.tokens * grow), 19, GOLDT)).child(tx(`${p.sessions} visits · ${(p.minutes / 60).toFixed(1)} h`, 12, SKY))), 12))
+        : [frame(tx("No dungeons explored this month.", 15, SKY))]);
+    } else if (tab === "jobs") {
+      const grade = n => n >= 20e6 ? ["★", GOLDT] : n >= 10e6 ? ["S", "#FF9573"] : n >= 5e6 ? ["A", "#F79BBE"] : n >= 2e6 ? ["B", "#CBA6FF"] : n >= 1e6 ? ["C", SKY] : n >= 3e5 ? ["D", HPC] : ["E", "#C9D2E3"];
+      body = frame(v_flex().gap(4)
+        .child(h_flex().px(4).child(tx("Job", 12, DIM).flex_1()).child(tx("Rank", 12, DIM).w(60)).child(tx("Reward", 12, DIM).w(110)))
+        .children(chats.map((c, k) => { const [g, gc] = grade(c.tokens); const sel = this.jobSel === k;
+          return h_flex().id(`job-${k}`).gap(10).items_center().py(7).px(4).rounded(5).cursor_pointer().when(sel, e => e.bg(NAVY2)).hover(s => s.bg(NAVY2))
+            .on_click((_e, cx) => { this.jobSel = k; cx.notify(); })
+            .child(cursor(sel))
+            .child(v_flex().flex_1().min_w(0).child(tx(c.title, 15, WHITE).truncate()).child(tx(`Client: ${c.project} · ${c.account}${c.automated ? " · helper" : ""} · ${c.minutes} min`, 12, SKY).truncate()))
+            .child(tx(g, 20, gc).w(60)).child(tx(fmt(c.tokens), 16, GOLDT).w(110)); })));
+    } else {
+      body = frame(v_flex().gap(10).child(tx(`${earned} of ${BADGES.length} badges earned`, 16, GOLDT))
+        .child(h_flex().flex_wrap().gap(10).children(BADGES.map(([name, need, ok, glyph], k) =>
+          v_flex().id(`badge-${k}`).w(176).gap(6).p(10).rounded(8).items_center().bg(ok ? NAVY2 : "#101C33").border_1().border_color(ok ? GOLDT : "#2B3F63")
+            .opacity(this.statsIn ? (ok ? 1 : 0.5) : 0).transition("opacity", 250 + k * 80).tooltip(ok ? `Earned · ${need}` : `Locked · ${need}`)
+            .child(div().p(2).rounded(22).bg(ok ? GOLDT : "#2B3F63").child(div().size(40).rounded(20).flex().items_center().justify_center()
+              .bg(ok ? "#3A2E10" : "#101C33").font_family(FONT).text_size(20).text_color(ok ? GOLDT : DIM).child(ok ? glyph : "?")))
+            .child(tx(name, 15, ok ? WHITE : DIM)).child(tx(need, 11, SKY))))));
+    }
+
+    // ---- floor transition: black screen with the section's dungeon name and floor
+    const fx = this.floorFx;
+    const curtain = fx && v_flex().absolute().left(0).top(0).right(0).bottom(0).items_center().justify_center().gap(8).bg("#000000")
+      .opacity(fx.on ? 1 : 0).transition("opacity", 280)
+      .child(tx(fx.name, 30, WHITE)).child(tx(fx.floor, 22, SKY));
+    return root(v_flex().flex_1().min_h(0).gap(12)
+      .child(h_flex().flex_1().min_h(0).gap(12).items_start()
+        .child(menu)
+        .child(v_flex().id("grove-stats-scroll").flex_1().h_full().min_h(0).overflow_y_scrollbar().child(body)))
+      .child(dialogue))
+      .when(Boolean(curtain), e => e.child(curtain));
+  }
+
+  // Fade to black, show the floor name, swap the section underneath, fade back in.
+  floorTo(id, cx) {
+    if ((this.statsTab ?? props()?.tab ?? "team") === id || this.floorFx) return;
+    const names = { team: ["Grove Base", 1], roster: ["Explorer Camp", 2], map: ["Ledger Woods", 3], dungeons: ["Project Caverns", 4], jobs: ["Job Board", 5], badges: ["Badge Hall", 6] };
+    const [name, f] = names[id] ?? ["Unknown", 1];
+    this.floorFx = { name, floor: `B${f}F`, on: false }; cx.notify();
+    cx.timer.after(20, cx => { this.floorFx.on = true; cx.notify(); });
+    cx.timer.after(700, cx => { this.statsTab = id; this.dlgLine = 0; this.statsIn = false; this.statsT = 0; cx.notify(); });
+    cx.timer.after(1050, cx => { this.floorFx.on = false; cx.notify(); this.statsAnimate(cx); this.statsType(cx); });
+    cx.timer.after(1400, cx => { this.floorFx = null; cx.notify(); });
+  }
+
+  // Typewriter for the partner dialogue.
+  statsType(cx) {
+    const token = (this.dlgToken ?? 0) + 1; this.dlgToken = token; this.dlgChars = 0;
+    const tick = cx => { if (this.dlgToken !== token) return; this.dlgChars += 2; cx.notify(); if (this.dlgChars < 400) cx.timer.after(28, tick); };
+    cx.timer.after(120, tick);
+  }
+
+  // Bars and counters start at zero and grow in; called on open, refresh and section change.
+  statsAnimate(cx) {
+    const started = Date.now();
+    cx.timer.after(40, cx => { this.statsIn = true; cx.notify(); });
+    const tick = cx => { this.statsT = Math.min(1, (Date.now() - started) / 900); cx.notify(); if (this.statsT < 1) cx.timer.after(33, tick); };
+    cx.timer.after(33, tick);
   }
 
   openTracker() {
-    const open = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Project tracker");
-    if (open) run("tab.select", { id: open.id });
-    else run("tab.new", { name: "Project tracker", mod: "grove", props: { view: "dashboard" } });
+    // A dialog, like Statistics: the split view of chats is shared by every tab, so a tracker tab could open but not be reached.
+    const stale = spaces().flatMap(sp => sp.tabs).find(t => t.name === "Project tracker");   // an older tracker tab is replaced by the window
+    if (stale) try { run("tab.close", { id: stale.id }); } catch {}
+    openOverlay({ mod: "grove", kind: "dialog", width: 1240, height: 860, props: { view: "dashboard" } });
   }
+
 
   start(accountId, projectId, coordinator = false) {
     const p = this.data.projects.find(p => p.id === projectId) ?? this.data.projects[0];
@@ -584,11 +1237,19 @@ export default class Grove extends View {
     const left = Math.max(0, Math.min(100, 100 - w.used));
     const color = stale ? t.dim : left <= 20 ? AMBER : accent;
     const name = w.minutes === 300 ? "5 hours" : w.minutes === 10080 ? "Weekly" : w.minutes ? `${w.minutes} min` : w.name;
+    // Countdown to the reset, shown beside the name; the exact time is on hover (formatted by hand:
+    // this runtime ignores toLocaleString options).
     const resets = w.resetsAt ? new Date(w.resetsAt * 1000) : null;
-    const resetLabel = resets ? resets.toLocaleString(undefined, { weekday: w.minutes === 10080 ? "short" : undefined, hour: "numeric", minute: "2-digit" }) : "unknown";
+    const mins = resets ? Math.max(0, Math.round((resets - Date.now()) / 60000)) : null;
+    const countdown = mins == null ? "" : mins <= 0 ? "resetting" : mins < 60 ? `resets in ${mins}m`
+      : mins < 1440 ? `resets in ${Math.floor(mins / 60)}h ${mins % 60}m` : `resets in ${Math.floor(mins / 1440)}d ${Math.floor(mins % 1440 / 60)}h`;
+    const h = resets?.getHours();
+    const resetLabel = resets ? `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][resets.getDay()]} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][resets.getMonth()]} ${resets.getDate()}, ${h % 12 || 12}:${String(resets.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}` : "unknown";
     return v_flex().gap(4).mt(7)
       .child(h_flex().justify_between().items_center()
-        .child(text(name, 10.5, t.muted).tooltip(`Resets ${resetLabel}`))
+        .child(h_flex().gap(6).items_baseline().min_w(0).tooltip(`Resets ${resetLabel}`)
+          .child(text(name, 10.5, t.muted).flex_none())
+          .when(Boolean(countdown), e => e.child(text(`· ${countdown}`, 10, mins != null && mins < 60 ? GREEN : t.dim).truncate())))
         .child(text(`${left.toFixed(0)}% left`, 11, color).font_medium()))
       .child(div().w_full().h(4).rounded(2).bg(t.border)
         .child(div().h(4).w(this.entered ? Math.max(1, width * left / 100) : 1).rounded(2).bg(color)
@@ -766,9 +1427,9 @@ export default class Grove extends View {
     const sel = (shared(SEL) ?? []).filter(a => chats.some(c => c.address === a));
     const on = Boolean(shared(SAVED));
     const preset = shared(PRESET) ?? "grid";
-    const apply = (list, id) => list.length ? openSplit(list, id) : closeSplit();
+    const apply = (list, id) => list.length ? openSplit(list, id, true) : closeSplit();
     const toggle = a => () => apply(sel.includes(a) ? sel.filter(x => x !== a) : [...sel, a], preset);
-    const reorder = list => openSplit(list, preset);
+    const reorder = list => openSplit(list, preset, true);
     const makeMain = a => () => { const c = chats.find(x => x.address === a); if (c) setPin(c, true); reorder([a, ...sel.filter(x => x !== a)]); };
     const unpin = a => () => { const c = chats.find(x => x.address === a); if (c) setPin(c, false); };
     const move = (a, d) => () => {
@@ -809,26 +1470,36 @@ export default class Grove extends View {
     if (allChips.length > MAXCHIPS) chips.push(div().id("strip-overflow").flex_none().h(26).px(10).flex().items_center().rounded(13).cursor_pointer()
       .border_1().border_color(t.border).bg(t.surface).text_size(11).text_color(t.muted).hover(s => s.bg(t.raised))
       .tooltip("Show every chat and choose which are on screen").on_click(() => this.openPicker()).child(`+${allChips.length - MAXCHIPS} more ▾`));
-    const presets = [["single", "Single"], ["rows", "Stack"], ["cols", "Side"], ["grid", "Grid"], ["main-left", "Main L"], ["main-top", "Main T"], ["center", "Center"]];
+    const presets = [["single", "▢", "Single"], ["rows", "☰", "Stack"], ["cols", "◫", "Side"], ["grid", "⊞", "Grid"], ["main-left", "◧", "Main L"], ["main-top", "⬒", "Main T"], ["center", "◈", "Center"]];
+    const ghost = (id, title, tip, fn) => h_flex().id(id).flex_none().h(28).px(10).gap(5).items_center().rounded(8).cursor_pointer().text_size(11)
+      .bg(t.raised).border_1().border_color(t.border).text_color(t.muted)
+      .hover(s => s.border_color("#5F9C7B").text_color(t.foreground)).when(Boolean(tip), e => e.tooltip(tip)).on_click(fn).child(title);
     return h_flex().size_full().px(10).gap(8).items_center().bg(t.chrome).text_color(t.foreground)
-      .child(h_flex().flex_none().gap(4).children(presets.map(([id, title]) => {
-        const active = id === "single" ? !on : on && preset === id;
-        return div().id(`strip-preset-${id}`).h(26).px(9).flex().items_center().rounded(7).cursor_pointer().text_size(11)
-          .bg(active ? "#244F3C" : t.surface).border_1().border_color(active ? t.accent : t.border)
-          .text_color(active ? t.foreground : t.muted).hover(s => s.bg(t.raised))
-          .on_click(() => id === "single" ? closeSplit() : apply(sel.length ? sel : chats.map(c => c.address), id)).child(title);
-      })))
+      .child(h_flex().flex_none().h(32).p(3).gap(2).items_center().rounded(10).bg(t.surface).border_1().border_color(t.border)
+        .children(presets.map(([id, glyph, title]) => {
+          const active = id === "single" ? !on : on && preset === id;
+          return h_flex().id(`strip-preset-${id}`).h(24).px(8).gap(5).items_center().rounded(7).cursor_pointer().text_size(11)
+            .when(active, e => e.bg("#27603F").border_1().border_color("#4FA077").shadow_sm().text_color("#DDF7E8").font_semibold())
+            .when(!active, e => e.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+            .tooltip(`${title} layout`)
+            .on_click(() => id === "single" ? closeSplit() : apply(sel.length ? sel : chats.map(c => c.address), id))
+            .child(text(glyph, 12, active ? "#DDF7E8" : null)).child(title);
+        })))
       .child(div().w(1).h(18).bg(t.border).flex_none())
       .when(this.needy().length > 0, e => e.child(div().id("strip-needs").flex_none().h(26).px(10).flex().items_center().rounded(13).cursor_pointer()
         .bg("#3A2E14").border_1().border_color(AMBER).text_size(11).text_color(AMBER).font_semibold()
         .hover(s => s.opacity(0.85)).on_click(() => this.focusNeedy()).child(`⚑ ${this.needy().length} need${this.needy().length === 1 ? "s" : ""} you`)))
       .child(h_flex().id("strip-chats").flex_1().min_w(0).gap(6).items_center().overflow_x_scroll().children(chips))
-      .child(div().id("strip-free").flex_none().h(26).px(9).flex().items_center().rounded(7).cursor_pointer().text_size(11)
-        .bg(t.surface).border_1().border_color(t.border).text_color(t.muted).hover(s => s.bg(t.raised))
-        .tooltip("Turn these chats into real panes you can drag, swap and resize")
-        .on_click(() => freePanes(sel.length ? sel : groupAgents(chats).slice(0, 4).map(c => c.address), preset)).child("✥ Free panes"))
-      .child(div().id("strip-layouts").flex_none().text_size(11).text_color(t.muted).cursor_pointer().on_click(() => this.openLayouts()).child("Layouts ▾"))
-      .child(div().id("strip-more").flex_none().text_size(11).text_color(t.dim).cursor_pointer().on_click(() => this.openPicker()).child("Order…"));
+      .child(h_flex().id("strip-pin").flex_none().h(28).px(10).gap(5).items_center().rounded(8).cursor_pointer().text_size(11)
+        .when(Boolean(shared(LPIN)), e => e.bg("#27603F").border_1().border_color("#4FA077").text_color("#DDF7E8").font_semibold())
+        .when(!shared(LPIN), e => e.bg(t.raised).border_1().border_color(t.border).text_color(on ? t.muted : t.dim).hover(s => s.border_color("#5F9C7B").text_color(t.foreground)))
+        .tooltip(shared(LPIN) ? "Layout pinned: Grove keeps this arrangement and brings it back after updates. Click to unpin." : on ? "Pin this layout so Grove keeps it and brings it back after updates" : "Open a layout first, then pin it")
+        .on_click((_e, cx) => { pinLayout(!shared(LPIN)); cx.notify(); })
+        .child(shared(LPIN) ? "◉ Pinned" : "○ Pin layout"))
+      .child(ghost("strip-free", "✥ Free panes", "Turn these chats into real panes you can drag, swap and resize",
+        () => freePanes(sel.length ? sel : groupAgents(chats).slice(0, 4).map(c => c.address), preset)))
+      .child(ghost("strip-layouts", "☷ Layouts ▾", "Saved arrangements", () => this.openLayouts()))
+      .child(ghost("strip-more", "⇅ Order", "Choose and order the chats on screen", () => this.openPicker()));
   }
 
   splitBar() {
@@ -836,7 +1507,7 @@ export default class Grove extends View {
     const p = props();
     return h_flex().size_full().px(8).gap(6).items_center().bg(t.chrome).text_color(t.foreground)
       .child(text(`Split view · ${p.terminals.length}`, 11.5, t.dim).font_semibold().px(4))
-      .children(PRESETS.map(([id, title]) => this.button(`split-${id}`, title, () => openSplit(p.terminals, id), id === p.preset)))
+      .children(PRESETS.map(([id, title]) => this.button(`split-${id}`, title, () => openSplit(p.terminals, id, true), id === p.preset)))
       .child(div().flex_1())
       .child(this.button("split-edit", "Choose chats", () => this.openPicker()))
       .child(this.button("split-close", "Close split view", () => closeSplit()));
@@ -874,7 +1545,7 @@ export default class Grove extends View {
           if (!this.sel.length) return;
           const sel = [...this.sel], preset = this.preset;
           closeOverlay(props().overlay);
-          openSplit(sel, preset);
+          openSplit(sel, preset, true);
         }, true)));
   }
 
@@ -929,14 +1600,26 @@ export default class Grove extends View {
     const all = this.species();
     const saved = shared(CHATPETS) ?? {};
     const chats = [...live()].sort((x, y) => String(x.address).localeCompare(String(y.address), undefined, { numeric: true }));
-    const out = {}, used = new Set();
+    const out = {}, used = new Set([(this.currentSpecies()?.id ?? "treecko"), ...(this.data?.roles ?? []).map(rolePet)]);
+    const held = roleHolders(this.data?.roles, chats);
+    for (const c of chats) if (held[c.address]) { out[c.address] = rolePet(held[c.address]); used.add(out[c.address]); }
+    for (const c of chats.filter(temporaryHelper)) {   // helpers pick before new ordinary chats, so those can't take their pet
+      if (out[c.address]) continue;
+      // Pseudo-random but deterministic from the address: stable across every view, with no shared writes during render.
+      const h = [...String(c.address)].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
+      const pick = all.map((_, i) => all[(h + i) % all.length]).find(x => !used.has(x.id));
+      if (pick) { out[c.address] = pick.id; used.add(pick.id); }
+    }
     for (const c of chats) {                       // keep valid, non-duplicate choices
+      if (out[c.address]) continue;
+      if (temporaryHelper(c)) continue;           // helpers borrow a free pet only while live
       const id = saved[c.address];
       if (all.some(x => x.id === id) && !used.has(id)) { out[c.address] = id; used.add(id); }
     }
-    for (const c of chats) {                       // everyone else gets the first free species
+    for (const c of chats) {                       // ordinary chats cannot take a live helper's pet
+      if (temporaryHelper(c)) continue;
       if (out[c.address]) continue;
-      const free = all.find(x => !used.has(x.id)) ?? all[Object.keys(out).length % all.length];
+      const free = all.find(x => !used.has(x.id));
       if (free) { out[c.address] = free.id; used.add(free.id); }
     }
     return out;
@@ -945,6 +1628,8 @@ export default class Grove extends View {
   petMapHas(chat) { return live().some(c => String(c.address) === String(parentOf(chat))); }
 
   chatPetId(chat) { return this.petMap()[chat.address] ?? null; }
+
+  roleOf(chat) { return roleHolders(this.data?.roles, live())[chat.address] ?? null; }
 
   // Bring a chat to the front: in split view it joins (or is already in) the split; otherwise its tab shows.
   focusChat(chat) {
@@ -964,8 +1649,8 @@ export default class Grove extends View {
     const d = small ? { w: px(clip.width), h: px(clip.height) } : fit(clip.width, clip.height, 48);
     const next = all[(all.indexOf(sp) + 1) % all.length].id;
     return div().id(`pet-of-${chat.address}`).w(box).h(box).flex_none().flex().items_end().justify_center().cursor_pointer()
-      .tooltip(`${sp.name} · click to switch Pokémon`)
-      .on_click((_e, cx) => { setShared(CHATPETS, { ...this.petMap(), [chat.address]: next }); cx.notify(); })
+      .tooltip(this.roleOf(chat) ? `${sp.name} · ${this.roleOf(chat).title}` : temporaryHelper(chat) ? `${sp.name} · temporary helper` : `${sp.name} · click to switch Pokémon`)
+      .on_click((_e, cx) => { if (this.roleOf(chat) || temporaryHelper(chat)) return; setShared(CHATPETS, { ...this.petMap(), [chat.address]: next }); cx.notify(); })
       .child(image(clip.file).w(d.w).h(d.h));
   }
 
@@ -976,16 +1661,18 @@ export default class Grove extends View {
     const status = chatState(chat);
     const sp = this.species().find(x => x.id === this.chatPetId(chat));
     const sub = Boolean(parentOf(chat)) && this.petMapHas(chat);
+    const role = this.roleOf(chat);
     return h_flex().gap(9).items_center().py(6).px(8).rounded(7).hover(s => s.bg(t.raised))
       .when(sub, e => e.ml(14))
       .when(status === "blocked" || status === "error", e => e.bg("#3A2E14").border_1().border_color(AMBER))
       .child(this.chatPet(chat))
       .child(v_flex().flex_1().min_w(0).gap(3).id(`chat-${chat.address}`).cursor_pointer().on_click(() => this.focusChat(chat))
+        .when(Boolean(role), e => e.tooltip(`${sp?.name ?? ""} · ${role.title}\n${role.responsibilities.map(x => `• ${x}`).join("\n")}\nNow: ${chatTitle(chat)}`))
         .on_mouse_down("right", () => openOverlay({ mod: "grove", kind: "dialog", width: 420, height: 190, props: { view: "nickname", address: chat.address, current: (shared(NICK) ?? {})[chat.address] ?? "" } }))
         .child(h_flex().gap(6).items_baseline()
           .when(isMain, e => e.child(text("★", 11, GOLD).flex_none().tooltip("Main agent")))
           .when(Boolean(sp), e => e.child(text(sp.name, 11.5, ACCOUNT_COLOR[label(chat, "account")] ?? GREEN).font_semibold().flex_none()))
-          .child(text(`${sub ? (chat.parent ? "↳ sub-agent · " : "↳ worker · ") : ""}${chatTitle(chat)}`, 11, t.muted).truncate()))
+          .child(text(`${temporaryHelper(chat) ? "↳ temporary helper · " : sub ? (chat.parent ? "↳ sub-agent · " : "↳ worker · ") : ""}${role ? role.title : chatTitle(chat)}`, 11, role ? t.foreground : t.muted).truncate()))
         .child(h_flex().gap(5).child(text(STATE_LABEL[status] ?? status, 10, stateColor(status)).font_semibold().flex_none())
           .child(text(`· ${a?.name ?? "Unassigned"} · ${p?.name ?? "No project"}`, 10, t.dim).truncate())))
       .child(div().id(`pin-${chat.address}`).cursor_pointer().text_size(10).text_color(isPinned(chat) ? GOLD : t.dim).hover(s => s.text_color(t.foreground))
@@ -1011,10 +1698,16 @@ export default class Grove extends View {
         .child(h_flex().mt(8).justify_between().items_center().child(text("◆ PROJECTS", 10.5, GOLD).font_semibold())
           .child(div().id("add-project").text_size(11).text_color(GREEN).cursor_pointer().on_click((_e, cx) => this.add(cx)).child("+ Add")))
         .children(active.map(p => this.projectCard(p, true)))
-        .child(this.button("open-tracker", "Open project tracker  ↗", () => this.openTracker()))
-        .child(this.button("open-split", "Split view of chats  ⊞", () => this.openPicker()))
-        .child(this.button("open-chats", "Find a saved chat  ⌕", () => this.openChats()))
-        .child(this.button("open-stats", "Statistics  ▥", () => this.openStats()))
+        .child(v_flex().gap(8).mt(4)
+          .child(h_flex().gap(8)
+            .child(this.tile("open-tracker", "▦", "Project tracker", `${active.length} active · capacity`, GREEN, () => this.openTracker()))
+            .child(this.tile("open-images", "◩", "Send image", "Paste, preview, send", "#F79BBE", () => this.openImages())))
+          .child(h_flex().gap(8)
+            .child(this.tile("open-split", "⊞", "Split view", `${live().length} live chat${live().length === 1 ? "" : "s"}`, "#8FB8F0", () => this.openPicker()))
+            .child(this.tile("open-chats", "⌕", "Find a chat", "Search saved chats", "#C9A2F0", () => this.openChats())))
+          .child(h_flex().gap(8)
+            .child(this.tile("open-deliverables", "▣", "Deliverables", this.readyCount() ? `${this.readyCount()} ready for you` : "Packages and builds", AMBER, () => this.openDeliverables()))
+            .child(this.tile("open-stats", "▥", "Statistics", "Usage and trends", "#7FD3D8", () => this.openStats()))))
         .when(Boolean(this.error), e => e.child(text(this.error, 10.5, AMBER))))
       .child(div().pt(4).child(this.activity()))
       .child(this.petClicks(h_flex().id("pet-footer")).h(28).items_center().justify_between()
@@ -1032,7 +1725,8 @@ export default class Grove extends View {
         .child(v_flex().flex_1().gap(5).child(text("A place for every project.", 25).font_semibold())
           .child(text(`${active} active project${active === 1 ? "" : "s"} · ${chats.length} live chats · one shared workspace`, 12, t.dim)))
         .child(this.button("dash-add", "+ Add project", (_e, cx) => this.add(cx)))
-        .child(this.button("new-coordinator", "Start coordinator", (_e, cx) => this.menu("coordinate", {}, 340, 300, cx), true)))
+        .child(this.button("new-coordinator", "Start coordinator", (_e, cx) => this.menu("coordinate", {}, 340, 300, cx), true))
+        .when(Boolean(props()?.overlay), e => e.child(this.button("dash-close", "Close", () => closeOverlay(props().overlay)))))
       .child(v_flex().id("grove-dashboard-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(22)
         .child(v_flex().gap(8).child(this.heading("ACCOUNT CAPACITY", this.refreshButton("dash-refresh", "Refresh usage")))
           .child(h_flex().gap(12).children(this.data.accounts.map(a => div().flex_1().min_w(0).child(this.accountCard(a, accountWidth)))))
@@ -1205,7 +1899,7 @@ export default class Grove extends View {
   render(cx) {
     this.data = shared(DATA) ?? this.data;
     const view = props()?.view ?? "sidebar";
-    const content = view === "edit" ? this.editor(cx) : view === "menu" ? this.menuView(cx) : view === "pet-library" ? this.petLibrary(cx) : view === "project-pet" ? this.projectPetPicker(cx) : view === "split-bar" ? this.splitBar() : view === "layout-bar" ? this.layoutBar() : view === "split-picker" ? this.splitPicker(cx) : view === "dashboard" ? this.dashboard(cx) : view === "stats" ? this.statsView(cx) : view === "nickname" ? this.nicknameView() : view === "layouts" ? this.layoutsView(cx) : view === "chat-browser" ? this.chatBrowser(cx) : this.sidebar(cx);
+    const content = view === "edit" ? this.editor(cx) : view === "menu" ? this.menuView(cx) : view === "pet-library" ? this.petLibrary(cx) : view === "project-pet" ? this.projectPetPicker(cx) : view === "split-bar" ? this.splitBar() : view === "layout-bar" ? this.layoutBar() : view === "split-picker" ? this.splitPicker(cx) : view === "dashboard" ? this.dashboard(cx) : view === "stats" ? this.statsView(cx) : view === "nickname" ? this.nicknameView() : view === "layouts" ? this.layoutsView(cx) : view === "chat-browser" ? this.chatBrowser(cx) : view === "deliverables" ? this.deliverablesView(cx) : view === "images" ? this.imagesView(cx) : this.sidebar(cx);
     return content.id(`grove-${view}`).on_size_change((size, cx) => {
       if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); }
     });

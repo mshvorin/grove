@@ -8,6 +8,8 @@ Read the project's AGENTS.md and existing source-of-truth notes. If config.json 
 
 ## Delegation
 
+Coordinators and role chats (including chat, deliverables and named roles) may start temporary helpers whenever a task splits cleanly, such as running checks alongside coding. Write a short brief first and review the helper's report. Workers (role=worker) must not delegate. Helpers remain subject to the same maxWorkers cap, account reserve and isolated Git worktrees for --write.
+
 Use the runner command given in your opening brief:
 
     router.py refresh

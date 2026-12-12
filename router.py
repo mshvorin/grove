@@ -293,6 +293,7 @@ def snapshot():
             "python": cfg["python"], "script": str(Path(__file__)), "root": str(ROOT),
             "mascot": mascot, "mascotReady": mascot is not None,
             "companionLibrary": read_json(ROOT / "mascot" / "library" / "library.json", {"species": []}),
+            "roles": read_json(DATA / "roles.json", {"roles": []})["roles"],   # one Pokemon per job; see Grove roleHolders
             "at": time.time()}
 
 
@@ -317,6 +318,89 @@ def choose(accounts, kind, reserve, exclude=()):
 
 def project(project_id):
     return next(p for p in snapshot()["projects"] if p["id"] == project_id)
+
+
+DELIVERABLES = DATA / "deliverables.json"
+DELIVERY_STATES = ("ready", "live", "done")   # ready: finished, waiting on you; live: installed/deployed; done: put away
+
+
+def _tree_size(path, budget=1.5):
+    """Size of a file or folder in bytes; a very large folder returns what it counted so far."""
+    p = Path(path)
+    if p.is_file():
+        return p.stat().st_size
+    total, stop = 0, time.time() + budget
+    stack = [str(p)]
+    while stack and time.time() < stop:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        total += e.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def deliverables(action="list", **kw):
+    """Finished work handed to the user: packages, builds, reports, deployments."""
+    items = json.loads(DELIVERABLES.read_text(encoding="utf-8")) if DELIVERABLES.exists() else []
+    now = time.time()
+    if action == "add":
+        title = (kw.get("title") or "").strip()
+        if not title:
+            raise ValueError("A deliverable needs a title")
+        status = kw.get("status") or "ready"
+        if status not in DELIVERY_STATES:
+            raise ValueError("status must be ready, live or done")
+        item = next((i for i in items if i["title"] == title and i.get("path") == kw.get("path")), None)
+        if item is None:
+            item = {"id": uuid.uuid4().hex[:8], "created": now}
+            items.append(item)
+        item.update({"title": title, "project": kw.get("project") or "", "path": kw.get("path") or "", "kind": kw.get("kind") or "package",
+                     "note": kw.get("note") or "", "status": status, "updated": now})
+    elif action in ("set", "remove"):
+        item = next((i for i in items if i["id"] == kw.get("id")), None)
+        if item is None:
+            raise ValueError("No deliverable with that id")
+        if action == "remove":
+            items.remove(item)
+        else:
+            if kw.get("status") not in DELIVERY_STATES:
+                raise ValueError("status must be ready, live or done")
+            item.update({"status": kw["status"], "updated": now})
+    if action == "ls":
+        target = Path(kw.get("path") or "").resolve()
+        roots = [Path(i["path"]).resolve() for i in items if i.get("path")]
+        roots = [r if r.is_dir() else r.parent for r in roots]
+        if not any(r == target or r in target.parents for r in roots):
+            raise ValueError("That folder is not inside a deliverable")
+        entries = []
+        with os.scandir(target) as it:
+            for e in it:
+                try:
+                    st = e.stat()
+                    folder = e.is_dir()
+                    entries.append({"name": e.name, "path": e.path, "dir": folder, "size": None if folder else st.st_size, "mtime": st.st_mtime})
+                except OSError:
+                    pass
+        entries.sort(key=lambda x: (not x["dir"], x["name"].lower()))
+        return {"path": str(target), "entries": entries[:2000], "truncated": len(entries) > 2000}
+    if action != "list":
+        DELIVERABLES.write_text(json.dumps(items, indent=2), encoding="utf-8")
+    out = []
+    for i in items:
+        row = dict(i)
+        path = i.get("path")
+        row["exists"] = bool(path) and Path(path).exists()
+        row["dir"] = row["exists"] and Path(path).is_dir()
+        row["size"] = _tree_size(path) if row["exists"] else None
+        out.append(row)
+    out.sort(key=lambda r: (DELIVERY_STATES.index(r["status"]), -r["updated"]))
+    projects = sorted({p["name"] for p in snapshot()["projects"]} | {i["project"] for i in items if i.get("project")})
+    return {"items": out, "projects": projects}
 
 
 def sync_companions():
@@ -421,8 +505,12 @@ def prompt_for(project_id, role, task="", workdir=None):
             + (f"For EVERY coding task in Codex, first read and apply {cfg['ponytail']}; this is mandatory. " if cfg.get("ponytail") else "")
             + f"Runner command: {cfg['python']} {ROOT / 'router.py'}. "
             + ("Maintain the handoff before finishing a task and before delegating. Use the runner delegate command for actual Codex/Claude workers. "
-               "Check usage and task fit. Only the coordinator delegates; workers do not. " if role == "coordinator" else
-               "Stay within your assigned scope. Do not start agents. Report results and exact changed files to your parent with hc send. ")
+               "Check usage and task fit. Write a short brief and review each helper's report; workers must not delegate. " if role == "coordinator" else
+               "Stay within your assigned scope. Do not start agents. Report results and exact changed files to your parent with hc send. " if role == "worker" else
+               "This is bookkeeping only. Do not delegate, start agents, or start work yourself. Never edit project code. "
+               "Maintain only your assigned records when asked, report to your parent with hc send, then wait. " if role in ("deliverables", "backlog") else
+               "Stay within your assigned scope. When a task splits cleanly, you may start temporary helpers with the runner delegate command. "
+               "Write a short brief first and review each helper's report. Preserve the maxWorkers cap, account reserve, and isolated Git worktrees for --write; workers must not delegate. ")
             + f"\nTask: {task or 'Read the handoff and existing project notes, then wait for the user to give the next task.'}")
 
 
@@ -432,7 +520,9 @@ def launch_command(a, project_id, role, task="", model=None, workdir=None):
     if a["provider"] == "codex":
         instructions = ((f"All coding work MUST read and follow {cfg['ponytail']}. " if cfg.get("ponytail") else "")
                         + f"Read and follow the coordination policy at {ROOT / 'POLICY.md'}.")
-        return [cfg["codex"], "--no-daemon", "-m", model or a["model"],
+        light = role in ("deliverables", "backlog")   # bookkeeping only: lightest model and reasoning to save the user's limits
+        return [cfg["codex"], "--no-daemon", "-m", model or ("gpt-6-luna" if light else a["model"]),
+                *(["-c", "model_reasoning_effort=\"low\""] if light else []),
                 "-c", "forced_login_method=\"chatgpt\"",
                 "-c", "developer_instructions=" + json.dumps(instructions), prompt]
     settings = {"statusLine": {"type": "command", "command":
@@ -596,6 +686,51 @@ def login_command(a):
     return [config()["claude"], "auth", "login"]
 
 
+IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+
+def inbox(action, paths=()):
+    """Images to send to a chat. Kept under the app's mods/grove/inbox so Grove can show them;
+    a chat gets the absolute path. paste: the clipboard's image; add: copies of picked or dropped files."""
+    from PIL import Image, ImageGrab
+    app = Path(config()["appHome"])
+    box = app / "mods" / "grove" / "inbox"
+    box.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    added = []
+    if action == "paste":
+        grabbed = ImageGrab.grabclipboard()
+        if isinstance(grabbed, list):                      # copied files rather than pixels
+            paths = [p for p in grabbed if Path(p).suffix.lower() in IMAGE_TYPES]
+        elif grabbed is not None:
+            dest = box / f"{stamp}-pasted.png"
+            grabbed.save(dest)
+            added.append(dest)
+        if not added and not paths:
+            raise ValueError("The clipboard has no image. Copy a screenshot or an image first.")
+    for i, src in enumerate(paths):
+        src = Path(src)
+        if src.suffix.lower() not in IMAGE_TYPES or not src.is_file():
+            continue
+        dest = box / f"{stamp}-{i}-{src.name}"
+        shutil.copy2(src, dest)
+        added.append(dest)
+    if action in ("paste", "add") and not added:
+        raise ValueError("None of those are images (png, jpg, gif, webp, bmp).")
+    items = []
+    for f in sorted(box.iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)[:40]:
+        if f.suffix.lower() not in IMAGE_TYPES:
+            continue
+        try:
+            with Image.open(f) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        items.append({"name": re.sub(r"^\d{8}-\d{6}-(\d+-)?", "", f.name), "path": str(f), "file": f"mods/grove/inbox/{f.name}",
+                      "w": w, "h": h, "size": f.stat().st_size, "mtime": f.stat().st_mtime})
+    return {"items": items, "added": [str(a) for a in added]}
+
+
 def install():
     cfg = config()
     app = Path(cfg["appHome"])
@@ -610,6 +745,8 @@ def install():
                 (dest / file.name).write_text(text, encoding="utf-8")
             else:
                 shutil.copy2(file, dest / file.name)
+    if (mod_src / "fonts").is_dir():                # pixel font for the Statistics report (OFL, loads at start)
+        shutil.copytree(mod_src / "fonts", dest / "fonts", dirs_exist_ok=True)
     # Real companion assets only; the retired hand-drawn SVGs are not installed.
     for pattern in ("*.gif", "*.png", "*.webp"):
         for file in (ROOT / "mascot").glob(pattern):
@@ -956,7 +1093,7 @@ def main():
         else:
             p.add_argument("--account", choices=[a["id"] for a in config()["accounts"]])
         p.add_argument("--project", default="herdr-workspace")
-        p.add_argument("--role", choices=["coordinator", "worker", "chat"], default="coordinator" if name == "coordinator" else "chat")
+        p.add_argument("--role", choices=["coordinator", "worker", "chat", "deliverables", "backlog"], default="coordinator" if name == "coordinator" else "chat")
         p.add_argument("--task", default="")
         p.add_argument("--model")
         p.add_argument("--workdir")
@@ -980,6 +1117,18 @@ def main():
     p.add_argument("session")
     p.add_argument("--account", required=True)
     sub.add_parser("stats")
+    d = sub.add_parser("deliver", help="finished work for the user: list, add, set status, remove")
+    d.add_argument("action", choices=["list", "add", "set", "remove", "ls"])
+    d.add_argument("--id")
+    d.add_argument("--title")
+    d.add_argument("--project")
+    d.add_argument("--path")
+    d.add_argument("--kind", choices=["package", "report", "deploy", "files"])
+    d.add_argument("--note")
+    d.add_argument("--status", choices=list(DELIVERY_STATES))
+    p = sub.add_parser("inbox", help="images to send to a chat: list, paste the clipboard's image, or add files")
+    p.add_argument("action", choices=["list", "paste", "add"])
+    p.add_argument("paths", nargs="*")
     sub.add_parser("pet-dex")
     p = sub.add_parser("pet-add", help="download and build one Pokemon's original sprites into the companion library")
     p.add_argument("query")
@@ -1031,6 +1180,10 @@ def main():
         sys.exit(resume_run(args.session, args.account))
     elif args.command == "stats":
         result = usage_stats()
+    elif args.command == "deliver":
+        result = deliverables(args.action, id=args.id, title=args.title, project=args.project, path=args.path, kind=args.kind, note=args.note, status=args.status)
+    elif args.command == "inbox":
+        result = inbox(args.action, args.paths)
     elif args.command == "pet-dex":
         sys.path.insert(0, str(ROOT))
         import add_pokemon

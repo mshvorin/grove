@@ -38,6 +38,11 @@
       "title": "Grove: saved layouts",
       "command": "grove.layouts",
       "words": "split arrangement restore save layout"
+    },
+    {
+      "title": "Grove: deliverables",
+      "command": "grove.deliverables",
+      "words": "deliverables finished packages builds ready deploy files handoff"
     }
   ]
 }
