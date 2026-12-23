@@ -1,5 +1,5 @@
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, ScrollHandle, Scrollbar, TextView, Textarea, TextareaState } from "gpui-base";
 import { layout, theme, run, agents, terminals, spaces, focused, exec, checking, shared, setShared, props, openOverlay, closeOverlay, pickFolder, window, notify, nextCommand, readTextFile, writeTextFile, pickFiles, hc } from "herdr";
 
 const PYTHON = "__GROVE_PYTHON__";
@@ -16,8 +16,9 @@ const itemFor = id => PROJECT_ITEMS[[...String(id)].reduce((n, c) => n + c.charC
 // Any number of accounts: colour by provider and position among that provider's accounts.
 const CODEX_COLORS = ["#5FD4B5", "#E5B45A", "#6FB1FF", "#C58BFF", "#E58BC0"];
 const CLAUDE_COLORS = ["#E8785F", "#F0A35E", "#D9708F", "#C9824A"];
+let colorAccounts = [];
 const ACCOUNT_COLOR = new Proxy({}, { get: (_t, id) => {
-  const all = shared(DATA)?.accounts ?? [];
+  const all = colorAccounts;
   const a = all.find(x => x.id === id);
   if (!a) return undefined;
   const palette = a.provider === "claude" ? CLAUDE_COLORS : CODEX_COLORS;
@@ -26,7 +27,10 @@ const ACCOUNT_COLOR = new Proxy({}, { get: (_t, id) => {
 const AMBER = "#E5B870";
 const RED = "#EC8D90";
 const DATA = "grove.snapshot";
+const IMAGE_QUEUE = "grove.imageQueue";
 const PET = "grove.pet.species";
+const CHAT_PORTRAIT = "grove.chat.userPortrait";
+const ROLE_SPRITES = "grove.roleSprites";
 const SIZE = "grove.pet.size";
 // Small = the game's own pixel size (the 2x clips shown at exactly half, so every pixel is whole).
 const scaleNow = () => (shared(SIZE) ?? "small") === "small" ? 0.5 : 1;
@@ -64,22 +68,59 @@ const LAYOUTS = "grove.layouts";
 const chatTitle = t => (shared(NICK) ?? {})[t.address] || agents().find(a => a.address === t.address)?.title || t.title || t.name || t.address;
 // Roles (data/roles.json): one Pokemon per job. The live chat with the role's project and kind holds it,
 // A named terminal owns its role exclusively; a stale preference leaves the role vacant.
+// Same rule as holds() in router.py: the role id on a terminal decides between roles of one kind.
+const holds = (r, c) => { const id = label(c, "role-id"); return id ? id === r.id : r.kind !== "chat" || Boolean(r.session || r.prefer); };
 const roleHolders = (roles, chats) => {
   const out = {}, taken = new Set();
   for (const r of roles ?? []) {
-    const fits = chats.filter(c => !temporaryHelper(c) && !taken.has(c.address) && label(c, "project") === r.project && (label(c, "role") ?? "chat") === r.kind);
-    const c = r.prefer ? fits.find(c => c.address === r.prefer) : fits[0];
+    const fits = chats.filter(c => !temporaryHelper(c) && !taken.has(c.address) && label(c, "project") === r.project && (label(c, "role") ?? "chat") === r.kind && holds(r, c));
+    const c = r.session ? (fits.find(c => c.address === r.prefer && label(c, "session") === r.session)
+                          ?? fits.find(c => label(c, "session") === r.session))
+      : r.prefer ? fits.find(c => c.address === r.prefer) : fits[0];
     if (c) { out[c.address] = r; taken.add(c.address); }
   }
   return out;
 };
-const rolePet = r => r.pokemon ?? shared(PET) ?? "treecko";
+const rolePet = r => shared(ROLE_SPRITES)?.[r.id] ?? r.pokemon ?? shared(PET) ?? "treecko";
+const agentTitle = (chat, role) => role ? `${nice(role.pokemon).replace(/^./, c => c.toUpperCase())} - ${role.title}` : chatTitle(chat);
 const temporaryHelper = c => label(c, "role") === "worker" && Boolean(label(c, "coordinator"));
 const chatState = t => typeof t.status === "string" ? t.status : t.status?.state ?? "idle";
+const roleHash = id => [...id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7);
+const ledgeState = c => !c ? "offline" : ["blocked", "approval", "waiting"].includes(chatState(c)) ? "blocked" : chatState(c);
+const ledgeClip = (sp, state) => {
+  const names = state === "idle" || state === "offline" ? ["Sleep", "EventSleep", "Idle"]
+    : state === "error" ? ["Laying", "Sleep", "Idle"] : state === "blocked" ? ["Pose", "Rotate", "Idle"]
+    : state === "done" ? ["Hop", "Pose", "Idle"] : state === "working" ? ["Walk", "Idle"] : ["Idle", "Sit"];
+  return names.map(n => sp.animations.find(a => a.name === n)).find(Boolean) ?? sp.animations[0];
+};
+const travelFacing = (from, to) => to > from ? "Right" : to < from ? "Left" : "Down";
+const ledgeDirection = (clip, facing) => clip.directions > 1 ? Math.max(0, Math.min(DIRECTIONS.indexOf(facing), clip.directions - 1)) : 0;
+const ledgeDepth = state => ({ offline: 0, idle: 0, error: 1, done: 2, working: 3, blocked: 4 })[state] ?? 0;
+// The library is baked at 2x; half is the original pixel size, independent of preview size controls.
+const ledgeSize = clip => Math.max(clip.width, ...(clip.directionSizes ?? []).map(s => s.width)) / 2;
+function ledgeRoutes(team, width) {
+  const available = Math.max(0, width - 24);
+  return team.map(({ role, sp }, i) => {
+    const size = Math.max(...["working", "idle", "blocked", "done", "error", "offline", "posed"].map(s => ledgeSize(ledgeClip(sp, s))));
+    const low = Math.min(available / 2, size / 2 + 4), high = Math.max(low, available - size / 2 - 4);
+    const hash = roleHash(role.id), count = 3 + hash % 2;
+    // Every route spans the ledge; distinct hashed middle points and start indices let walkers cross.
+    const points = Array.from({ length: count }, (_, n) => {
+      const fraction = n === 0 ? (hash % 13) / 100 : n === 1 ? 1 - ((hash >>> 5) % 13) / 100 : ((hash >>> (n * 6)) % 81 + 10) / 100;
+      return low + (high - low) * fraction;
+    });
+    const rest = low + (high - low) * (i + .25 + (hash % 50) / 100) / Math.max(1, team.length);
+    return { low, high, rest, points, startIndex: hash % count, phase: hash % 1000, width: size,
+      speed: sp.id === "metagross" ? 15 : sp.id === "bulbasaur" ? 27 : 18 + hash % 10 };
+  });
+}
 // Split view: a window overlay whose layout tree holds the chosen live terminals in many arrangements.
 const PRESETS = [["cols", "Columns"], ["rows", "Rows"], ["grid", "Grid"], ["grid3", "Grid 3-wide"], ["grid2", "Grid 2-wide"], ["main-left", "Main left"], ["main-top", "Main top"], ["center", "Main center"]];
 function splitTree(a, preset) {
-  const b = (x, w) => ({ type: "block", content: { terminal: x }, ...(w ? { size: { weight: w } } : {}) });
+  const b = (x, w) => ({ type: "column", ...(w ? { size: { weight: w } } : {}), children: [
+    { type: "block", size: { px: 28 }, content: { mod: "grove", props: { view: "terminal-header", terminal: x } } },
+    { type: "block", content: { terminal: x } }
+  ] });
   // A visible seam between chats: a gap of dark desk with a brighter line down the middle.
   const box = (type, children, w) => ({ type, children, gap: 8, background: "#060b08", divider: { width: 2, color: "#7fb596", hover: "accent" }, ...(w ? { size: { weight: w } } : {}) });
   const grid = cols => box("column", Array.from({ length: Math.ceil(a.length / cols) }, (_, i) => box("row", a.slice(i * cols, i * cols + cols).map(x => b(x)))));
@@ -107,9 +148,69 @@ const PRESET = "grove.split.preset";
 // A pinned layout { preset, chats: [pinKey] } is kept: automatic re-arrangements use its preset, and
 // Grove brings it back after an update or reinstall resets the layout. Your own choices move the pin.
 const LPIN = "grove.layout.pin";
+function reconcileHandoffs(roles) {
+  const chats = live(), replacements = {}, oldKeys = {};
+  for (const r of roles ?? []) {
+    const old = r.previous?.terminal, next = r.prefer;
+    if (old && next && old !== next && chats.some(c => c.address === next)) {
+      replacements[old] = next;
+      oldKeys[old] = r.previous?.session;   // stable identity survives even when the old terminal is already gone
+    }
+  }
+  if (!Object.keys(replacements).length) return;
+  const sel = shared(SEL) ?? [], want = [...new Set(sel.map(a => replacements[a] ?? a))];
+  const keys = {};
+  for (const [old, next] of Object.entries(replacements)) {
+    const a = chats.find(c => c.address === old), b = chats.find(c => c.address === next);
+    const from = a ? pinKey(a) : oldKeys[old];
+    if (b && from && from !== pinKey(b)) keys[from] = pinKey(b);
+  }
+  const replaceKeys = list => [...new Set(list.map(k => keys[k] ?? k))];
+  const replaceTree = (node, seen = new Set()) => {
+    const terminal = node.children?.find(c => c.content?.terminal)?.content.terminal;
+    if (terminal) {
+      const next = replacements[terminal] ?? terminal;
+      if (seen.has(next)) return null;
+      seen.add(next);
+    }
+    const content = node.content;
+    return { ...node, ...(content ? { content: { ...content,
+      ...(content.terminal ? { terminal: replacements[content.terminal] ?? content.terminal } : {}),
+      ...(content.props?.terminal ? { props: { ...content.props, terminal: replacements[content.props.terminal] ?? content.props.terminal } } : {}) } } : {}),
+      ...(node.children ? { children: node.children.map(c => replaceTree(c, seen)).filter(Boolean) } : {}) };
+  };
+  // Never return early on an unchanged selection: the live tree, saved layout and pins can still hold the old refs.
+  // Each store is rewritten only when it really changes, and a failed layout write leaves every other store alone.
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const cur = layout(), next = cur && flattenSplitLayout(replaceTree(cur));
+  if (next && !same(cur, next)) {
+    try { run("layout.set", { layout: next }); }
+    catch (e) { notify({ title: "Hand-off", body: "Pane move failed, nothing else changed: " + String(e.message ?? e), level: "error" }); return; }
+  }
+  if (!same(sel, want)) setShared(SEL, want);
+  const saved = shared(SAVED);
+  if (saved) { const s2 = replaceTree(saved); if (!same(saved, s2)) setShared(SAVED, s2); }
+  const pins = pinnedKeys(), p2 = replaceKeys(pins);
+  if (!same(pins, p2)) setShared(PIN, p2);
+  const pin = shared(LPIN);
+  if (pin) { const c2 = replaceKeys(pin.chats); if (!same(pin.chats, c2)) setShared(LPIN, { ...pin, chats: c2 }); }
+}
 function swapMain(node, replacement) {
   if (node.id === "main") return replacement;
   return node.children ? { ...node, children: node.children.map(c => swapMain(c, replacement)) } : node;
+}
+function flattenSplitLayout(node) {
+  const children = node.children?.map(flattenSplitLayout);
+  // The work-body row only adds fixed margins around the sheet row. One row suffices.
+  if (node.id === "work-body" && node.type === "row") {
+    const sheet = children?.find(c => c.id === "sheet");
+    if (sheet?.type === "row" && JSON.stringify(sheet).includes('"split-root"') &&
+        children.every(c => c === sheet || (c.type === "row" && !c.children?.length && c.size?.px !== undefined))) {
+      return { ...sheet, children: children.flatMap(c => c === sheet ? c.children :
+        [{ ...c, min: c.size.px, max: c.size.px }]) };
+    }
+  }
+  return children ? { ...node, children } : node;
 }
 function openSplit(terminals, preset = "grid", yours = false) {
   if (!terminals.length) return;
@@ -122,13 +223,14 @@ function openSplit(terminals, preset = "grid", yours = false) {
   setShared(SEL, terminals);
   setShared(PRESET, preset);
   if (pin && yours) setShared(LPIN, { preset, chats: terminals.map(a => live().find(c => c.address === a)).filter(Boolean).map(pinKey) });
-  try { run("layout.set", { layout: swapMain(saved, { ...splitTree(terminals, preset), id: "split-root" }) }); }
+  try { run("layout.set", { layout: flattenSplitLayout(swapMain(saved, { ...splitTree(terminals, preset), id: "split-root" })) }); }
   catch (e) { notify({ title: "Split view", body: String(e.message ?? e), level: "error" }); }
 }
 // Put one more chat on the right of what is on screen (used when a chat is asked for by name).
 function pullChat(address) {
   if (!address) return;
-  const sel = shared(SEL) ?? [];
+  const available = new Set(live().map(c => c.address));
+  const sel = (shared(SEL) ?? []).filter(a => available.has(a));
   if (shared(SAVED) && sel.length) { openSplit(sel.includes(address) ? sel : [...sel, address], shared(PRESET) ?? "cols"); return; }   // re-apply: the saved flag can outlive a reinstall
   // Preferred: a real pane beside the one you are in. Real panes drag, swap, resize and zoom natively.
   try { run("terminal.keep", { terminal: address, place: "right" }); return; } catch {}
@@ -209,24 +311,63 @@ function groupAgents(chats) {
   return chats.filter(c => !parentOf(c) || !has(parentOf(c))).sort((a, b) => rank(a) - rank(b) || (rank(a) === -1 ? pinAt(a) - pinAt(b) : rank(a) === 1 ? stamp(b) - stamp(a) : urgency(a) - urgency(b))).flatMap(family);
 }
 const stateColor = s => s === "working" ? GREEN : s === "blocked" || s === "error" ? AMBER : s === "done" ? "#A1B4ED" : theme().dim;
+function conversationExpression(message) {
+  const prose = message.replace(/```[\s\S]*?```/g, "");
+  if (/\b(sad|sorry|disappointed)\b/i.test(prose)) return "Sad";
+  if (/\b(blocked|failed|stuck|unavailable)\b/i.test(prose)) return "Worried";
+  if (/\b(fixed|installed|verified|passed|done|completed)\b/i.test(prose)) return "Happy";
+  if (/\b(found|traced|learned|diagram|explains?)\b/i.test(prose)) return "Inspired";
+  if (/\b(check|review|working|build|try|investigate)\b/i.test(prose)) return "Determined";
+  return "Normal";
+}
+
+// Line diff for the Statistics "File Diff" tab. Returns {ops:[[" "|"-"|"+", line]], added, removed, changed} or {error}.
+// ponytail: plain LCS table (trimmed common ends first), capped; Myers if bigger inputs ever matter.
+const DIFF_MAX_LINES = 5000, DIFF_MAX_CELLS = 6e6;
+function diffLines(a, b) {
+  const A = a.split(/\r?\n/), B = b.split(/\r?\n/);
+  if (A.length > DIFF_MAX_LINES || B.length > DIFF_MAX_LINES) return { error: `Too large: each file is limited to ${DIFF_MAX_LINES} lines.` };
+  let lo = 0; while (lo < A.length && lo < B.length && A[lo] === B[lo]) lo++;
+  let ea = A.length, eb = B.length; while (ea > lo && eb > lo && A[ea - 1] === B[eb - 1]) { ea--; eb--; }
+  const n = ea - lo, m = eb - lo;
+  if (n * m > DIFF_MAX_CELLS) return { error: "Too many differing lines to compare here (limit about 2,400 changed lines per file)." };
+  const w = m + 1, L = new Uint16Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    L[i * w + j] = A[lo + i] === B[lo + j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+  const ops = A.slice(0, lo).map(s => [" ", s]);
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && A[lo + i] === B[lo + j]) { ops.push([" ", A[lo + i]]); i++; j++; }
+    else if (i < n && (j >= m || L[(i + 1) * w + j] >= L[i * w + j + 1])) ops.push(["-", A[lo + i++]]);
+    else ops.push(["+", B[lo + j++]]);
+  }
+  for (let k = ea; k < A.length; k++) ops.push([" ", A[k]]);
+  // A run of removals followed by additions counts as changed lines: min(del, add) of each block.
+  let added = 0, removed = 0, changed = 0;
+  for (let k = 0; k < ops.length;) {
+    if (ops[k][0] === " ") { k++; continue; }
+    let d = 0, p = 0; while (k < ops.length && ops[k][0] !== " ") { if (ops[k][0] === "-") d++; else p++; k++; }
+    const c = Math.min(d, p); changed += c; removed += d - c; added += p - c;
+  }
+  return { ops, added, removed, changed };
+}
 
 export default class Grove extends View {
   init(_props, cx) {
     this.data = shared(DATA) ?? { accounts: [], projects: [], reservePercent: 20 };
     this.width = ["dashboard", "stats"].includes(props()?.view) ? 900 : 320;
+    if (props()?.view === "terminal-header") return;
     this.refreshing = false;
     this.snapshotBusy = false;
     this.done = false;
     this.entered = false;
     this.error = "";
-    this.happy = false;
-    this.override = null;
-    this.variant = 0;
     if (props()?.view === "pet-library" || props()?.view === "project-pet") {
       this.search = InputState.new({ placeholder: "Search by name or number" });
       this.search.on("change", (_e, cx) => cx.notify());
     }
     const view0 = props()?.view;
+    if ((view0 ?? "sidebar") === "sidebar") this.agentsScroll = ScrollHandle.new();
     if (view0 === "nickname") {
       this.nick = InputState.new({ value: props().current ?? "", placeholder: "Nickname for this chat" });
       this.nick.on("change", (_e, cx) => cx.notify()); this.nick.focus();
@@ -241,15 +382,53 @@ export default class Grove extends View {
       this.chatResults = []; this.searchChats(cx);
     }
     this.handle = cx.focus_handle();
+    if (view0 === "conversation") {
+      this.conversationTarget = props()?.target ?? "coordinator";
+      this.showExample = Boolean(props()?.example);
+      this.showChatPortraits = Boolean(props()?.portraits);
+      this.composer = TextareaState.new({ placeholder: "Write a message…", rows: 3,
+        value: shared(`grove.draft.${this.conversationTarget}`) ?? "" });
+      this.composer.on("change", (_event, cx) => {
+        setShared(`grove.draft.${this.conversationTarget}`, this.composer.value());
+        cx.notify();
+      });
+      this.composer.on("submit", (event, cx) => {
+        if (event.secondary && !event.shift) this.sendConversation(cx);
+      });
+      this.composer.on("paste_other", (_event, cx) => this.attachConversationImage(["paste"], cx));
+      this.chatScroll = ScrollHandle.new();
+      if (!checking()) {
+        this.readConversation(cx);
+        cx.timer.every(3000, cx => this.readConversation(cx));
+      }
+      return;
+    }
     if (view0 === "deliverables") {
       exec(DRAG_HELPER, ["--serve", DRAG_ARM], { timeout: 4 * 3600000 }).catch(() => {});   // exits at once if already running
       this.armWrite = readTextFile(DRAG_ARM).then(t => { this.armText = t; }).catch(() => { this.armText = null; });
       this.delivSearch = InputState.new({ placeholder: "Search this view" });
       this.delivSearch.on("change", (_e, cx) => cx.notify());
     }
+    if (view0 === "stats") {
+      this.diff = { mode: "unified", a: null, b: null, name: ["", ""], err: "" };
+      this.diffPath = [InputState.new({ placeholder: "Path to the first file" }), InputState.new({ placeholder: "Path to the second file" })];
+      this.diffPath.forEach(x => x.on("change", (_e, cx) => cx.notify()));
+      this.diffScroll = ScrollHandle.new();
+    }
     if (view0 === "images") {
       this.imgNote = InputState.new({ placeholder: "Add a message (optional)" });
+      this.imgQueueScroll = ScrollHandle.new();
       this.imgNote.on("change", (_e, cx) => cx.notify());
+      if (!checking()) {
+        this.imageQueueDo("list", cx);
+        cx.timer.every(800, cx => {
+          const queue = shared(IMAGE_QUEUE);
+          if (JSON.stringify(queue) !== JSON.stringify(this.imgQueueSeen)) {
+            this.imgQueueSeen = queue;
+            cx.notify();
+          }
+        });
+      }
     }
     if (["nickname", "layouts", "chat-browser", "deliverables", "images"].includes(view0)) return;
     // One-time state flip; the native transitions do the animating (no polling).
@@ -267,11 +446,19 @@ export default class Grove extends View {
     }
     // Cheap state check (not a frame clock): redraw as soon as another window changes the pet choices.
     cx.timer.every(400, cx => {
-      const key = [shared(PET), shared(FACE), shared(CLICK), shared(SIZE), shared(PRESET), JSON.stringify(shared(CHATPETS)), JSON.stringify(shared(SEL)), shared(SAVED) ? 1 : 0].join("|");
+      const key = [shared(PET), shared(FACE), shared(CLICK), shared(SIZE), shared(PRESET), JSON.stringify(shared(CHATPETS)), JSON.stringify(shared(ROLE_SPRITES)), JSON.stringify(shared(SEL)), shared(SAVED) ? 1 : 0].join("|");
       if (key !== this.petKey) { this.petKey = key; cx.notify(); }
-      if ((props()?.view ?? "sidebar") === "sidebar") { this.watchUsage(); this.trackRecent(); this.pollDeliveries(); }
+      if ((props()?.view ?? "sidebar") === "sidebar") {
+        this.syncEnsemble(cx);
+        this.watchUsage(); this.trackRecent(); this.pollDeliveries();
+      }
     });
-    if (["split-bar", "split-picker", "layout-bar"].includes(props()?.view)) { this.sel = []; this.preset = "grid"; return; }
+    if (["split-bar", "split-picker", "layout-bar"].includes(props()?.view)) {
+      const available = new Set(live().map(c => c.address));
+      this.sel = [...new Set(shared(SEL) ?? [])].filter(a => available.has(a));
+      this.preset = shared(PRESET) ?? "grid";
+      return;
+    }
     if (checking()) return;
     const stale = () => Date.now() - (shared("grove.refreshedAt") ?? 0) > 120000;
     this.reload(cx, "snapshot");
@@ -283,6 +470,8 @@ export default class Grove extends View {
     });
     if (stale()) this.reload(cx, "auto");
     if ((props()?.view ?? "sidebar") === "sidebar") {
+      this.imageQueueDo("drain", cx);
+      cx.timer.every(4000, cx => this.imageQueueDo("drain", cx));
       this.commands(cx);
       cx.timer.after(2500, () => { try { restoreSplit(); } catch {} });
       cx.timer.every(4000, () => { if (shared(LPIN)) try { restoreSplit(); } catch {} });
@@ -307,12 +496,14 @@ export default class Grove extends View {
         else if (/^main:/.test(name)) { const a = name.split(":")[1], s = shared(SEL) ?? []; openSplit([a, ...s.filter(x => x !== a)], shared(PRESET) ?? "main-left"); }
         else if (/^move:/.test(name)) { const [, a, d] = name.split(":"), s = [...(shared(SEL) ?? [])], i = s.indexOf(a), j = i + Number(d); if (i >= 0 && j >= 0 && j < s.length) { [s[i], s[j]] = [s[j], s[i]]; openSplit(s, shared(PRESET) ?? "grid"); } }
         else if (name === "split") this.openPicker();
+        else if (name?.startsWith("split-preset:") && PRESETS.some(([id]) => id === name.slice(13))) openSplit(shared(SEL) ?? [], name.slice(13), true);
+        else if (name === "reconcile-handoffs") reconcileHandoffs(this.data?.roles);
         else if (name === "split-exit") closeSplit();
         else if (/^split-all/.test(name)) openSplit(live().map(x => x.address), name.split(":")[1] ?? "grid");
         else if (name === "split-auto") openSplit(live().filter(x => chatState(x) === "working").map(x => x.address), "grid");
+        else if (name === "pet-random-portrait") this.randomizeCompanions([], cx);
         else if (/^pet-face-/.test(name ?? "")) setShared(FACE, name.slice(9));
         else if (name === "pet-menu") this.petMenu();
-        else if (name === "pet-report") notify({ title: "Pet resume check", body: JSON.stringify(this.lastWave ?? "no wave yet"), level: "info" });
         else if (name === "needs-me") this.focusNeedy();
         else if (name === "pet-size-large" || name === "pet-size-small") setShared(SIZE, name.slice(9));
         else if (name === "pet-more") this.petMenu({ tab: "more" });
@@ -321,24 +512,56 @@ export default class Grove extends View {
         else if (/^pet-/.test(name ?? "")) {
           const pose = name.slice(4);
           if (this.species().some(x => x.id === pose)) setShared(PET, pose);
-          else if (pose === "happy") this.wave(cx);
-          else if (["idle", "working", "attention", "sleep", "auto"].includes(pose)) this.override = pose === "auto" ? null : pose;
         } else if (name === "stats") this.openStats();
         else if (name === "chats") this.openChats();
         else if (name === "deliverables") this.openDeliverables();
         else if (name === "images") this.openImages();
+        else if (name === "conversation") this.openConversation();
+        else if (name === "conversation-example") this.openConversation(undefined, true);
+        else if (name === "conversation-portrait") this.openConversation(undefined, false, true);
         else if (name.startsWith("stats:")) openOverlay({ mod: "grove", kind: "dialog", width: 1180, height: 840, props: { view: "stats", tab: name.slice(6) } });
         else if (name.startsWith("deliv-open:")) openOverlay({ mod: "grove", kind: "dialog", width: 1480, height: 820, props: { view: "deliverables", open: name.slice(11) } });
         else if (/^pin:/.test(name)) { const c = live().find(x => x.address === name.slice(4)); if (c) { setPin(c, true); cx.notify(); } }
         else if (name === "free") freePanes(shared(SEL) ?? [], shared(PRESET) ?? "cols");
         else if (name === "agents-all") { this.agentsAll = !this.agentsAll; cx.notify(); }
+        else if (name === "agents-top" || name === "agents-bottom") {
+          this.agentsScroll.scroll_to_item(name === "agents-top" ? 0 : Math.max(0, live().length - 1)); cx.notify();
+        }
+        else if (name === "agents-up" || name === "agents-down") this.scrollAgents(name === "agents-up" ? -1 : 1, cx);
         else if (name === "worktree") { const p = this.data.projects.find(p => /dashboard/i.test(p.name)) ?? this.data.projects[0]; openOverlay({ mod: "worktree", kind: "dialog", width: 520, height: 400, props: { folder: p.path } }); }
         else if (name === "layouts") this.openLayouts();
+        else if (name === "share-team") this.shareTeam();
+        else if (name === "import-team") this.importTeam(cx);
         else if (/^nick:/.test(name)) { const [, a, ...n] = name.split(":"); setShared(NICK, { ...(shared(NICK) ?? {}), [a]: n.join(":") }); cx.notify(); }
         else if (/^save-layout:/.test(name)) { const sel = shared(SEL) ?? [], chats = live(); setShared(LAYOUTS, [...(shared(LAYOUTS) ?? []).filter(l => l.name !== name.slice(12)), { name: name.slice(12), preset: shared(PRESET) ?? "grid", chats: sel.map(a => ({ address: a, title: chatTitle(chats.find(c => c.address === a) ?? { address: a }) })) }]); }
         else if (name === "tracker") this.openTracker();
         cx.notify();
       }
+    });
+  }
+
+  // Sharing: roles and their Pokemon only. share.py leaves out logins, chats, projects and paths.
+  shareTeam() {
+    exec(PYTHON, [SCRIPT, "team", "export"], { timeout: 20000 }).then(r => {
+      if (r.code !== 0) throw new Error(JSON.parse(r.stderr).error);
+      const out = JSON.parse(r.stdout);
+      notify({ title: "Team saved", body: out.check.length ? `Look at ${out.check.join(", ")} before you send it: an email, link or folder may be in there.` : `${out.roles} roles in ${baseName(out.file)}. Read it before you send it.` });
+      exec("explorer.exe", [`/select,${out.file}`]).catch(() => {});
+      return exec("notepad.exe", [out.file], { timeout: 3600000 });
+    }).catch(e => notify({ title: "Share team", body: String(e.message ?? e), level: "error" }));
+  }
+
+  importTeam(cx) {
+    cx.spawn(async cx => {
+      try {
+        const files = await pickFiles({ prompt: "Choose a Grove team file" });
+        if (!files?.length) return;
+        const r = await exec(PYTHON, [SCRIPT, "team", "import", files[0]], { timeout: 90000 });
+        if (r.code !== 0) throw new Error(JSON.parse(r.stderr).error);
+        const out = JSON.parse(r.stdout);
+        notify({ title: "Team added", body: out.added.length ? `Added ${out.added.join(", ")}.` : "You already have every role in that file." });
+        this.reload(cx, "snapshot");
+      } catch (e) { notify({ title: "Import team", body: String(e.message ?? e), level: "error" }); }
     });
   }
 
@@ -350,6 +573,29 @@ export default class Grove extends View {
       throw new Error(message || "The action could not be completed");
     }
     return JSON.parse(r.stdout);
+  }
+
+  // Grove Chat: replace the terminal that holds this role with another login. The router checks idle/empty prompt/quota;
+  // Grove's reconcile then moves the replacement into the old pane and split slot.
+  async switchProvider(chat, account, cx) {
+    if (this.switching) { notify({ title: "Switch login", body: "A switch is already running. Wait for its result." }); return; }
+    this.switching = true; cx?.notify();
+    notify({ title: "Switch login", body: `Switching to ${account}…` });
+    try {
+      const r = await this.api(["switch-provider", chat.address, account]);
+      notify({ title: "Switch login", body: r.message });
+      await this.reloadNow();
+      reconcileHandoffs(this.data.roles);
+      if (this.conversationTarget === chat.address && r.terminal && r.terminal !== chat.address) {
+        const draft = this.composer.value();
+        this.conversationTarget = r.terminal;
+        setShared(`grove.draft.${r.terminal}`, draft);
+        this.conversation = null;
+        this.readConversation(cx);
+      }
+    }
+    catch (e) { try { notify({ title: "Switch login", body: String(e.message ?? e), level: "error" }); } catch {} }
+    finally { this.switching = false; cx?.notify(); }   // never leave the buttons dead
   }
 
   async reloadNow() {
@@ -377,6 +623,7 @@ export default class Grove extends View {
       try {
         this.data = await this.api([net ? "refresh" : "snapshot"]);
         setShared(DATA, this.data);
+        if ((props()?.view ?? "sidebar") === "sidebar") reconcileHandoffs(this.data.roles);
         if (net) setShared("grove.refreshedAt", Date.now());
         this.error = "";
         ok = true;
@@ -496,8 +743,331 @@ export default class Grove extends View {
   // Send an image to a chat: paste from the clipboard, pick or drop files, preview, then send its path.
   openImages() { openOverlay({ mod: "grove", kind: "dialog", width: 1120, height: 760, props: { view: "images" } }); }
 
+  openConversation(target, example = false, portraits = false) {
+    openOverlay({ mod: "grove", kind: "dialog", width: 1040, height: 860,
+      props: { view: "conversation", target: target ?? "coordinator", example, portraits } });
+  }
+
+  readConversation(cx) {
+    if (this.readingConversation) return;
+    const target = this.conversationTarget;
+    this.readingConversation = true;
+    cx.spawn(async cx => {
+      try {
+        const next = await this.api(["chat-transcript", target]);
+        if (target !== this.conversationTarget) return;
+        const firstLoad = !this.conversation;
+        const changed = JSON.stringify(next.messages) !== JSON.stringify(this.conversation?.messages);
+        const atBottom = this.chatScroll.offset().y + this.chatScroll.viewport_size().height >=
+          this.chatScroll.content_size().height - 40;
+        this.conversation = next;
+        if (!this.showExample && (firstLoad || (changed && atBottom))) this.scrollConversationToBottom();
+        this.conversationError = "";
+      } catch (error) { if (target === this.conversationTarget) this.conversationError = error.message; }
+      finally {
+        this.readingConversation = false;
+        if (target !== this.conversationTarget) this.readConversation(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  scrollConversationToBottom() {
+    // The plain ScrollHandle can reveal a direct child. Use a sentinel after the transcript.
+    this.chatScroll.scroll_to_item(1);
+  }
+
+  conversationComposerHeight() {
+    // The retained textarea's auto-grow counts hard lines in this Herdr build.
+    // Budget for soft-wrapped text too, using conservative average glyph width.
+    const columns = Math.max(24, Math.floor(((this.composerWidth || 620) - 28) / 9));
+    const rows = this.composer.value().split(/\r?\n/)
+      .reduce((total, line) => total + Math.max(1, Math.ceil(line.length / columns)), 0);
+    const visibleRows = this.expandComposer ? 12 : Math.max(4, Math.min(8, rows + 1));
+    return visibleRows * 24 + 18;
+  }
+
+  attachConversationImage(args, cx) {
+    if (this.chatBusy) return;
+    this.chatBusy = true;
+    cx.spawn(async cx => {
+      try {
+        const result = await this.api(["inbox", ...args]);
+        this.chatAttachment = result.items.find(item => result.added.includes(item.path));
+        this.chatFeedback = "";
+      } catch (error) { this.chatFeedback = error.message; }
+      finally { this.chatBusy = false; cx.notify(); }
+    });
+  }
+
+  sendConversation(cx) {
+    const message = this.composer.value().trim();
+    const target = this.conversation?.address;
+    const attachment = this.chatAttachment?.path;
+    if (this.chatBusy || this.showExample || !target || (!message && !attachment)) return;
+    const signature = JSON.stringify([target, message, attachment]);
+    if (this.chatRequest?.signature !== signature) {
+      this.chatRequest = { signature, id: `${Date.now()}-${Math.random().toString(36).slice(2)}` };
+    }
+    const args = ["queue-chat"];
+    if (attachment) args.push("--image", attachment);
+    args.push("--", target, message, this.chatRequest.id);
+    this.chatBusy = true;
+    cx.spawn(async cx => {
+      try {
+        const item = await this.api(args);
+        const queue = shared(IMAGE_QUEUE) ?? [];
+        if (!queue.some(entry => entry.id === item.id)) setShared(IMAGE_QUEUE, [...queue, item]);
+        if (this.composer.value().trim() === message) {
+          this.composer.set_value("");
+          setShared(`grove.draft.${this.conversationTarget}`, "");
+        }
+        this.chatAttachment = null;
+        this.chatRequest = null;
+        this.chatFeedback = "Queued";
+        this.imageQueueDo("drain", cx, undefined, target);
+      } catch (error) { this.chatFeedback = error.message; }
+      finally { this.chatBusy = false; cx.notify(); }
+    });
+  }
+
+  wakeConversation(role, cx) {
+    const waking = this.wakingAgents ??= new Set();
+    if (waking.has(role.id)) return;
+    waking.add(role.id);
+    this.chatFeedback = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        await this.api(["wake", role.id]);
+        this.chatFeedback = `${nice(role.pokemon)} is awake`;
+      } catch (error) { this.chatFeedback = error.message; }
+      finally { waking.delete(role.id); cx.notify(); }
+    });
+  }
+
+  conversationBody(markdown, key) {
+    const t = theme();
+    return markdown.split(/(```mermaid\s*\n[\s\S]*?\n```)/g).filter(Boolean).map((part, index) => {
+      if (part.startsWith("```mermaid")) {
+        const lines = part.split("\n");
+        const edges = lines.slice(2, -1).map(line => line.trim()).filter(Boolean);
+        // Render common flowchart edges as native cards. Preserve Markdown for other Mermaid syntax.
+        const parsed = edges.map(line => line.match(/^([\w]+)(?:\[([^\]]+)\])?\s*-->\s*([\w]+)(?:\[([^\]]+)\])?$/));
+        if (/^(flowchart|graph) (LR|RL|TB|TD|BT)\s*$/.test(lines[1]) && parsed.length && parsed.every(Boolean)) {
+          const names = {};
+          for (const [, left, leftName, right, rightName] of parsed) {
+            if (leftName) names[left] = leftName;
+            if (rightName) names[right] = rightName;
+          }
+          const node = id => div().px(12).py(9).rounded(7).border_1().border_color("#526F9A")
+            .bg("#20375F").child(text(names[id] ?? id, 12).font_semibold());
+          const panel = v_flex().gap(8).p(14).rounded(10).border_1().border_color("#526F9A").bg("#0F1E35");
+          if (/^(flowchart|graph) LR\s*$/.test(lines[1]) && parsed.every((edge, i) => !i || parsed[i - 1][3] === edge[1])) {
+            return panel.child(h_flex().gap(8).items_center().flex_wrap().child(node(parsed[0][1]))
+              .children(parsed.flatMap(([, , , right]) => [text("→", 15, GREEN), node(right)])));
+          }
+          return panel.children(parsed.map(([, left, , right]) =>
+            h_flex().gap(8).items_center().flex_wrap().child(node(left)).child(text("→", 14, GREEN)).child(node(right))));
+        }
+      }
+      return TextView.markdown(`chat-text-${key}-${index}`, part).raw_html(false).selectable(true);
+    });
+  }
+
+  conversationButton(id, label, action, selected = false, icon, hint) {
+    return h_flex().id(id).flex_none().h(32).px(10).gap(7).items_center().justify_center()
+      .rounded(7).border_1().border_color(selected ? "#F0C879" : "#536481")
+      .bg(selected ? "#F5D791" : "#1B2A42").text_color(selected ? "#33220C" : "#EBF1FC")
+      .text_size(12).font_semibold().cursor_pointer()
+      .hover(e => e.bg(selected ? "#FFE7AE" : "#2B4160").border_color(selected ? "#FFEAB7" : "#7696BD"))
+      .active(e => e.opacity(.76)).on_click(action)
+      .when(Boolean(icon), e => e.child(image(`mods/grove/ui/${icon}.None.png`).size(17).flex_none()))
+      .child(label)
+      .when(Boolean(hint), e => e.child(text(hint, 10, "#63471C").px(4).py(2).rounded(4).bg("#E7BF6E")));
+  }
+
+  conversationView(cx) {
+    const t = theme(), chat = this.conversation ?? {};
+    const chats = live();
+    const roles = roleHolders(this.data.roles, chats);
+    const activeRole = this.conversationTarget === "coordinator" ?
+      (this.data.roles ?? []).find(role => role.id === "coordinator") : roles[this.conversationTarget];
+    const library = this.species().filter(sp => sp.portraits?.length);
+    const partner = library.find(entry => entry.id === activeRole?.pokemon);
+    const preference = shared(CHAT_PORTRAIT) ?? {};
+    const player = library.find(entry => entry.id === preference.species) ??
+      library.find(entry => entry.id === "pikachu") ?? library[0];
+    const portrait = (id, sp, size, expression = "Normal") => {
+      const faces = sp?.portraits ?? [];
+      const face = faces.find(p => p.name === expression) ?? faces.find(p => p.name === "Normal") ?? faces[0];
+      return face ? div().size(size).flex_none().rounded(5).overflow_hidden()
+        .tooltip(`${sp.name} · ${nice(face.name)}`)
+        .child(image(face.file).id(`chat-portrait-${id}-${face.file}`).size(size)) :
+        div().size(size).flex_none().rounded(5).bg("#20375F");
+    };
+    const pickPortrait = (species, expression, cx) => {
+      setShared(CHAT_PORTRAIT, { species, expression });
+      cx.notify();
+    };
+    const mood = this.showExample ? "Inspired" : {
+      working: "Determined", done: "Happy", blocked: "Worried", error: "Sad", idle: "Normal",
+    }[chat.state] ?? "Normal";
+    const name = this.conversationTarget === "coordinator" ? "Treecko" :
+      agentTitle(chats.find(c => c.address === this.conversationTarget) ?? { address: this.conversationTarget },
+        roles[this.conversationTarget]);
+    const exit = () => closeOverlay(props().overlay);
+    const messages = this.showExample ? [
+      { role: "user", text: "How does a Grove request get to the right agent?" },
+      { role: "assistant", text: "**Treecko** clarifies your request. **Metagross** routes specialist work and checks the result.\n\n```mermaid\nflowchart LR\nA[You] --> B[Treecko]\nB --> C[Metagross]\nC --> D[Specialist]\nD --> E[Verified result]\n```" },
+    ] : chat.messages ?? [];
+    const pending = (shared(IMAGE_QUEUE) ?? []).filter(i => i.target === chat.address &&
+      (i.status === "pending" || i.status === "held"));
+    const next = pending.find(i => i.status === "pending");
+    const contextPercent = chat.context?.[1] ? Math.min(100, Math.round(100 * chat.context[0] / chat.context[1])) : null;
+    const press = this.conversationButton.bind(this);
+    return v_flex().size_full().bg("#101A2D").text_color("#F5F1EB")
+      .child(h_flex().relative().overflow_hidden().flex_none().items_center().gap(13).mx(18).mt(14).p(12).rounded(15)
+        .bg("#222B48").border_1().border_color("#646084").shadow_md()
+        .child(div().absolute().right(0).top(0).h_full().w(260).overflow_hidden()
+          .child(image("mods/grove/ui/BG/Dawn.1.png").w(260).h(178).opacity(.33)))
+        .child(div().p(3).rounded(9).bg("#F0CD81").shadow_sm().child(portrait("header", partner, 72, mood))
+          .tooltip(`${name} · ${mood}`))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().font_family("VT323").text_size(32).text_color("#F8D85A").child(name))
+          .child(h_flex().gap(6).items_center()
+            .when(Boolean(!this.showExample && chat.state), e => e.child(div().size(6).rounded(3).bg(stateColor(chat.state))))
+            .child(text(this.showExample ? "Diagram preview" :
+              [chat.account, chat.state && nice(chat.state)].filter(Boolean).join(" · "), 12, "#B8D5F5")))
+          .when(contextPercent !== null && !this.showExample, e => e.child(h_flex().items_center().gap(7).mt(4)
+            .child(h_flex().gap(2).children(Array.from({ length: 10 }, (_, i) =>
+              div().w(8).h(4).rounded(1).bg(i < Math.round(contextPercent / 10) ? "#E9C879" : "#4C526D"))))
+            .child(text(`${contextPercent}% context`, 10, "#B8D5F5")))))
+        .when(!this.showExample, e => e.child(press("chat-agents", this.showAgents ? "Hide agents" : "Agents", (_e, cx) => {
+          this.showAgents = !this.showAgents; cx.notify();
+        }, Boolean(this.showAgents), "Object/Tile_Compass")))
+        .child(press("chat-avatar", this.showChatPortraits ? "Done" : "Your portrait", (_e, cx) => {
+          this.showChatPortraits = !this.showChatPortraits;
+          cx.notify();
+        }, Boolean(this.showChatPortraits), "Item/Apple_Gold"))
+        .child(press("chat-example", this.showExample ? "Live conversation" : "Diagram example", (_e, cx) => {
+          this.showExample = !this.showExample; cx.notify();
+          if (!this.showExample) this.scrollConversationToBottom();
+        }))
+        .child(press("chat-terminal", "Terminal", () => {
+          exit();
+          if (chat.address) run("terminal.peek", { terminal: chat.address });
+        }))
+        .child(press("chat-close", "Close", exit)))
+      .when(!this.showExample && (roles[chat.address]?.logins?.length ?? 0) > 1, e => e.child(h_flex().flex_none().flex_wrap().items_center().gap(6).px(22).pt(8)
+        .child(text("Login", 11, "#B8D5F5"))
+        .children(roles[chat.address].logins.map(id => {
+          const here = id === chat.accountId, a = this.data.accounts.find(a => a.id === id), name = a ? a.name + (a.lastResort ? " · last resort" : "") : id;
+          const queued = this.data.pendingSwitches?.[chat.address] === id && !here;
+          return press(`chat-login-${id}`, queued ? `${name} (queued)` : name, (_e, cx) => { if (!here) this.switchProvider(chat, id, cx); }, here);
+        }))))
+      .when(Boolean(this.showAgents && !this.showExample), e => e.child(h_flex().gap(6).px(22).py(10).flex_wrap()
+        .child(this.button("chat-treecko", "Treecko", () => { exit(); this.openConversation(); }, this.conversationTarget === "coordinator"))
+        .children(chats.filter(c => roles[c.address] && roles[c.address].id !== "coordinator").map(c =>
+          this.button(`chat-agent-${c.address}`, nice(roles[c.address].pokemon), () => { exit(); this.openConversation(c.address); }, c.address === chat.address)))
+        .children((this.data.roles ?? []).filter(role => role.pokemon && role.id !== "coordinator" &&
+          !Object.values(roles).some(liveRole => liveRole.id === role.id)).map(role =>
+          this.button(`chat-wake-${role.id}`, this.wakingAgents?.has(role.id) ? `Waking ${nice(role.pokemon)}…` : `Wake ${nice(role.pokemon)}`,
+            (_e, cx) => this.wakeConversation(role, cx))))))
+      .when(Boolean(this.showChatPortraits && player), e => e.child(v_flex().mx(18).mt(8).p(10).gap(8).rounded(8)
+        .bg("#17284A").border_1().border_color("#526F9A")
+        .child(h_flex().gap(15).items_center().child(portrait("selection", player, 52, preference.expression))
+          .child(v_flex().flex_1().min_w(0).gap(8)
+            .child(text(player.name, 13, "#F8D85A").font_semibold())
+            .child(h_flex().id("chat-avatar-species").gap(6).overflow_x_scroll().children(library.map(sp =>
+              press(`chat-avatar-${sp.id}`, h_flex().items_center().gap(6)
+                .child(portrait(`pick-${sp.id}`, sp, 22)).child(text(sp.name, 12)),
+                (_e, cx) => pickPortrait(sp.id, "Normal", cx), sp.id === player.id))))
+            .child(h_flex().id("chat-avatar-faces").gap(5).overflow_x_scroll().children(
+              player.portraits.filter(face => !face.name.endsWith("^") || !player.portraits.some(p => p.name === face.name.slice(0, -1)))
+                .map(face => press(`chat-avatar-face-${face.name}`, h_flex().items_center().gap(6)
+                  .child(portrait(`pick-face-${face.name}`, player, 22, face.name)).child(text(nice(face.name), 12)), (_e, cx) =>
+                  pickPortrait(player.id, face.name, cx), face.name === (preference.expression ?? "Normal")))))))))
+      .child(v_flex().id("chat-messages").flex_1().min_h(0).items_center().px(22).py(24).overflow_y_scroll().track_scroll(this.chatScroll)
+        .child(v_flex().w_full().max_w(760).gap(22)
+        .when(Boolean(this.conversationError || chat.notice), e => e.child(text(this.conversationError || chat.notice, 12, t.dim)))
+        .children(messages.map((m, i) => {
+          const user = m.role === "user";
+          const face = div().p(3).rounded(8).shadow_sm().bg(user ? "#74ACB7" : "#E1BD78")
+            .child(portrait(`message-${i}`, user ? player : partner, 46,
+              user ? preference.expression : conversationExpression(m.text)));
+          return h_flex().w_full().gap(10).items_start()
+            .when(user, e => e.self_end().max_w(595))
+            .when(!user, e => e.child(face))
+            .child(v_flex().flex_1().min_w(0).gap(8).px(15).py(12).rounded(12).border_1().shadow_sm()
+              .bg(user ? "#1D3B46" : "#202E47")
+              .border_color(user ? "#406873" : "#455675")
+              .child(text(user ? "You" : name, 12, user ? "#AEE9DD" : "#F8D85A").font_semibold())
+              .children(this.conversationBody(m.text, `${i}-${m.role}`)))
+            .when(user, e => e.child(face));
+        }))).child(div().id("chat-end").h(1).flex_none()))
+      .when(!this.showExample, e => e.child(v_flex().items_center().px(22).pb(16)
+        .child(v_flex().w_full().max_w(760).gap(7)
+        .child(h_flex().items_center().gap(8)
+        .child(press("chat-activity", "Activity", (_e, cx) => { this.showActivity = !this.showActivity; cx.notify(); }, Boolean(this.showActivity)))
+        .child(text(this.showActivity && chat.activity ?
+          `${chat.activity.calls} tool calls · ${chat.activity.compactions} compactions in recent history` : "", 11, t.dim).flex_1())
+        .child(press("chat-latest", "↓ Bottom", () => this.scrollConversationToBottom())))
+        .when(pending.length > 0, e => e.child(v_flex().rounded(9).border_1().border_color("#48648A").bg("#111F36")
+          .child(h_flex().px(10).py(5).items_center()
+            .child(text(`Queued messages · ${pending.length}`, 12, "#B8D5F5").font_semibold().flex_1())
+            .child(press("chat-queue-toggle", this.hideChatQueue ? "Show" : "Collapse", (_e, cx) => {
+              this.hideChatQueue = !this.hideChatQueue; cx.notify();
+            })))
+          .when(!this.hideChatQueue, e => e.child(v_flex().id("chat-outbox").max_h(178).min_h(0).overflow_y_scrollbar()
+            .children(pending.map(item => {
+              const held = item.status === "held";
+              const expanded = this.openQueuedMessage === item.id;
+              const body = item.note?.trim() || "Image attachment";
+              return h_flex().id(`chat-queued-${item.id}`).px(10).py(6).gap(8).items_start()
+                .border_t_1().border_color("#304565")
+                .child(v_flex().flex_1().min_w(0).gap(2).cursor_pointer()
+                  .tooltip(expanded ? "Collapse message" : "Read full message")
+                  .on_click((_e, cx) => { this.openQueuedMessage = expanded ? null : item.id; cx.notify(); })
+                  .child(text(held ? "Held" : item === next ? "Up next" : "Waiting", 10, held ? AMBER : "#B8D5F5"))
+                  .child(text(body, 13, "#F1EEDC").when(!expanded, e => e.truncate()))
+                  .when(Boolean(item.image && item.note?.trim()), e => e.child(text("Image attached", 10, "#B8D5F5")))
+                  .when(Boolean(item.reason), e =>
+                    e.child(text(item.reason, 11, held ? AMBER : "#A3B8D4").truncate())))
+                .child(press(`chat-cancel-${item.id}`, held ? "Dismiss" : "Remove", (_e, cx) => this.imageQueueDo("cancel", cx, item.id)));
+            }))))))
+        .child(v_flex().gap(6).p(9).rounded(13).border_1().border_color("#596D8E").bg("#1D2A44").shadow_md()
+        .child(div().id("chat-compose-width").w_full().flex_none()
+          .on_size_change(({ width }, cx) => {
+            if (Math.abs((this.composerWidth ?? 0) - width) > 2) {
+              this.composerWidth = width;
+              cx.notify();
+            }
+          })
+          .child(Textarea.new(this.composer).w_full().h(this.conversationComposerHeight())
+            .px(10).py(8).rounded(8).bg("#141F34").text_color("#F1EEDC")))
+        .child(h_flex().gap(7).items_center()
+          .child(press("chat-paste", "Paste image", (_e, cx) => this.attachConversationImage(["paste"], cx)))
+          .child(press("chat-attach", "Attach image", (_e, cx) => cx.spawn(async cx => {
+            const paths = await pickFiles({ multiple: false, prompt: "Attach image" });
+            if (paths?.length) this.attachConversationImage(["add", ...paths], cx);
+          }), false, "Item/Box_Yellow"))
+          .when(Boolean(this.chatAttachment), e => e.child(this.button("chat-remove-image", `${this.chatAttachment.name} ×`, (_e, cx) => {
+            this.chatAttachment = null; cx.notify();
+          })))
+          .child(text(this.chatFeedback ?? this.imgError ?? "", 11, t.dim).flex_1())
+          .child(press("chat-expand-compose", this.expandComposer ? "Compact" : "Expand", (_e, cx) => {
+            this.expandComposer = !this.expandComposer;
+            this.composer.focus();
+            cx.notify();
+          }))
+          .child(press("chat-send", this.chatBusy ? "Working…" : "Send", (_e, cx) => this.sendConversation(cx), true,
+            "Item/Orb_Green", "Ctrl+Enter")))))));
+  }
+
   inboxDo(args, cx) {
-    this.imgBusy = true; this.imgError = ""; this.imgSent = "";
+    if (this.imgBusy) return;
+    this.imgBusy = true; this.imgError = "";
     cx.spawn(async cx => {
       try {
         const r = await this.api(["inbox", ...args]);
@@ -508,6 +1078,26 @@ export default class Grove extends View {
     });
   }
 
+  imageQueueDo(action, cx, requestId, target) {
+    const key = JSON.stringify([action, requestId, target]);
+    const running = this.imgQueueRequests ??= new Set();
+    if (running.has(key)) return;
+    running.add(key);
+    cx.spawn(async cx => {
+      try {
+        const args = ["image-queue", action];
+        if (requestId) args.push(requestId);
+        if (target) args.push("--target", target);
+        setShared(IMAGE_QUEUE, await this.api(args));
+      } catch (e) {
+        if (action !== "drain") this.imgError = String(e.message ?? e);
+      } finally {
+        running.delete(key);
+        cx.notify();
+      }
+    });
+  }
+
   imagesView(cx) {
     const t = theme();
     if (!this.imgs && !this.imgBusy && !this.imgError) this.inboxDo(["list"], cx);
@@ -515,20 +1105,33 @@ export default class Grove extends View {
     const sel = items.find(i => i.path === this.imgSel) ?? items[0];
     const chats = live();
     const roles = roleHolders(this.data?.roles, chats);
-    const nameOf = c => { const r = roles[c.address]; return r ? `${this.species().find(x => x.id === rolePet(r))?.name ?? ""} · ${r.title}` : chatTitle(c); };
-    const target = chats.find(c => c.address === this.imgTo) ?? chats.find(c => roles[c.address]?.id === "coordinator") ?? chats[0];
+    const nameOf = c => agentTitle(c, roles[c.address]);
+    const target = this.imgTo ? chats.find(c => c.address === this.imgTo) : chats.find(c => roles[c.address]?.id === "coordinator");
+    const rank = c => roles[c.address]?.id === "coordinator" ? 0 : roles[c.address] ? 1 : 2;
+    const recipients = [...chats].sort((a, b) => rank(a) - rank(b));
     const BW = 740, BH = 520, fit = sel ? (this.imgFull ? 1 : Math.min(1, BW / sel.w, BH / sel.h)) : 1;
     const kb = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
     const send = cx => {
-      if (!sel || !target) return;
-      const note = (this.imgNote.value() ?? "").trim().replace(/\s+/g, " ");
-      const msg = `${note ? `${note} ` : ""}[image: ${sel.path}]`, to = target.address, who = nameOf(target);
+      if (!sel || !target || this.imgBusy) return;
+      const note = (this.imgNote.value() ?? "").trim();
+      const to = target.address;
+      const payload = JSON.stringify([to, sel.path, note]);
+      let request = shared("grove.image.request");
+      if (request?.payload !== payload) {
+        request = { payload, id: `${Date.now()}-${Math.random().toString(36).slice(2)}` };
+        setShared("grove.image.request", request);
+      }
+      this.imgBusy = true; this.imgError = "";
+      cx.notify();
       cx.spawn(async cx => {
         try {
-          await hc(["send", to, msg]);
-          run("terminal.send_key", { keys: "enter", terminal: to });
-          this.imgSent = `Sent to ${who}`; this.imgError = ""; this.imgNote.set_value("");
-        } catch (e) { this.imgError = `Could not send: ${e.message ?? e}`; }
+          const queued = await this.api(["queue-image", to, sel.path, note, request.id]);
+          const queue = shared(IMAGE_QUEUE) ?? [];
+          if (!queue.some(i => i.id === queued.id)) setShared(IMAGE_QUEUE, [...queue, queued]);
+          this.imgNote.set_value("");
+          setShared("grove.image.request", null);
+        } catch (e) { this.imgError = String(e.message ?? e); }
+        this.imgBusy = false;
         cx.notify();
       });
     };
@@ -549,9 +1152,10 @@ export default class Grove extends View {
               .child(text(this.imgBusy ? "Working…" : "Paste a screenshot, choose files, or drop images anywhere here.", 13, t.muted))))
       .when(Boolean(sel), e => e.child(h_flex().gap(12).child(text(sel.name, 12).truncate().flex_1())
         .child(text(`${sel.w} × ${sel.h} · ${kb(sel.size)} · ${this.imgFull ? "actual size" : fit < 1 ? `${Math.round(fit * 100)}%` : "100%"}`, 11, t.dim))));
-    const side = v_flex().w(300).flex_none().h_full().p(14).gap(8).bg(t.surface).border_l_1().border_color(t.border)
+    const imageQueue = (shared(IMAGE_QUEUE) ?? []).filter(i => i.image && i.status !== "cancelled").reverse();
+    const side = v_flex().w(300).flex_none().h_full().min_h(0).p(14).gap(8).bg(t.surface).border_l_1().border_color(t.border)
       .child(text("SEND TO", 10, t.dim))
-      .child(v_flex().id("img-targets").flex_1().min_h(0).overflow_y_scrollbar().gap(2).children(chats.map(c => {
+      .child(v_flex().id("img-targets").flex_1().min_h(0).overflow_y_scrollbar().gap(2).children(recipients.map(c => {
         const on = target?.address === c.address;
         return h_flex().id(`img-to-${c.address}`).gap(8).px(8).py(6).rounded(7).items_center().cursor_pointer()
           .bg(on ? t.selected : "#00000000").when(!on, e => e.hover(s => s.bg(t.hover)))
@@ -560,10 +1164,24 @@ export default class Grove extends View {
           .child(v_flex().flex_1().min_w(0).child(text(nameOf(c), 12).truncate()).child(text(`${STATE_LABEL[chatState(c)] ?? chatState(c)} · ${c.address}`, 10, t.dim)));
       })))
       .child(Input.new(this.imgNote).h(34).px(10).w_full().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
-      .child(this.button("img-send", target ? `Send to ${nameOf(target)}` : "No chat to send to", (_e, cx) => send(cx), true))
-      .when(Boolean(this.imgSent), e => e.child(text(`✓ ${this.imgSent}`, 11.5, GREEN)))
+      .child(this.button("img-send", this.imgBusy ? "Working…" : target ? `Send to ${nameOf(target)}` : "Select a chat", (_e, cx) => send(cx), Boolean(sel && target)))
+      .when(imageQueue.length > 0, e => e
+        .child(text(`IMAGE QUEUE (${imageQueue.length})`, 10, t.dim).flex_none())
+        .child(div().relative().flex_1().min_h(0)
+          .child(v_flex().id("img-queue").h_full().min_h(0).pr(10).overflow_y_scroll().track_scroll(this.imgQueueScroll).gap(5)
+            .children(imageQueue.map(i => {
+              const c = chats.find(c => c.address === i.target);
+              const active = i.status === "pending" || i.status === "held";
+              return v_flex().id(`img-queue-${i.id}`).flex_none().px(8).py(5).rounded(5).bg(t.raised).gap(3)
+                .child(text(`${i.status === "sent" ? "Sent" : i.status === "pending" ? "Queued" : "Held"} · ${c ? nameOf(c) : i.target}`, 11.5, i.status === "sent" ? GREEN : t.foreground))
+                .when(Boolean(i.reason), e => e.child(text(i.reason, 10.5, t.muted)))
+                .when(active, e => e.child(h_flex().gap(4)
+                  .when(i.hold === "target" || i.hold === "legacy", e => e.child(this.button(`retry-${i.id}`, "Retry", (_e, cx) => this.imageQueueDo("resume", cx, i.id))))
+                  .child(this.button(`cancel-${i.id}`, i.status === "held" ? "Dismiss" : "Cancel", (_e, cx) => this.imageQueueDo("cancel", cx, i.id)))));
+            })))
+          .child(Scrollbar.vertical("img-queue").absolute().inset_0().mode("always"))))
       .when(Boolean(this.imgError), e => e.child(text(this.imgError, 11.5, AMBER)))
-      .child(text("The chat gets the image's file path and reads it from there.", 10.5, t.dim));
+      .child(text("Grove keeps a copy and asks the chat to inspect it.", 10.5, t.dim));
     const strip = h_flex().id("img-strip").flex_none().h(84).px(14).gap(8).items_center().overflow_x_scroll().border_t_1().border_color(t.border)
       .children(items.map((i, k) => {
         const on = sel?.path === i.path, f = Math.min(64 / i.w, 56 / i.h);
@@ -985,7 +1603,7 @@ export default class Grove extends View {
       return div().p(2).rounded(6).bg(EDGE).flex_none().child(div().size(size).rounded(4).overflow_hidden().bg("#0A1426")
         .child(f ? image(f.file).size(size) : div().size_full().flex().items_center().justify_center().font_family(FONT).text_size(size / 2).text_color(SKY).child("?")));
     };
-    const SECTIONS = [["team", "Team", "Grove Base"], ["roster", "Roster", "Explorer Camp"], ["map", "Dungeon Map", "Ledger Woods"], ["dungeons", "Dungeons", "Project Caverns"], ["jobs", "Job List", "Job Board"], ["badges", "Badges", "Badge Hall"]];
+    const SECTIONS = [["team", "Team", "Grove Base"], ["roster", "Roster", "Explorer Camp"], ["map", "Dungeon Map", "Ledger Woods"], ["dungeons", "Dungeons", "Project Caverns"], ["jobs", "Job List", "Job Board"], ["badges", "Badges", "Badge Hall"], ["diff", "File Diff", "Diff Lab"]];
     const tab = this.statsTab ?? props()?.tab ?? "team";
     const leader = shared(PET) ?? "treecko";
     const leaderName = sp(leader)?.name ?? "Partner";
@@ -1011,7 +1629,7 @@ export default class Grove extends View {
     const RANKS = [["Normal", 0, "#C9D2E3"], ["Bronze", 2e6, "#D99A5B"], ["Silver", 10e6, "#E3E8F0"], ["Gold", 25e6, GOLDT], ["Diamond", 50e6, "#A6EEF9"],
       ["Super", 100e6, "#F79BBE"], ["Ultra", 200e6, "#CBA6FF"], ["Hyper", 400e6, "#FF9573"], ["Master", 800e6, WHITE]];
     const ri = RANKS.reduce((k, r, i) => total >= r[1] ? i : k, 0), rank = RANKS[ri], next = RANKS[ri + 1];
-    const MEMBER = { "claude-pro": leader, "codex-a": "pikachu", "codex-b": "eevee" };
+    const MEMBER = Object.fromEntries(d.accounts.map((a, i, all) => [a.id, a.provider === "claude" ? leader : ["pikachu", "eevee"][all.slice(0, i).filter(x => x.provider !== "claude").length % 2]]));
     const snapAcc = id => (this.data?.accounts ?? shared(DATA)?.accounts ?? []).find(a => a.id === id);
     const left = (a, minutes) => { const w = (a?.windows ?? []).find(x => x.minutes === minutes); return w ? 100 - w.used : null; };
     const projPet = name => (this.data?.projects ?? shared(DATA)?.projects ?? []).find(p => p.name === name)?.pokemon;
@@ -1019,7 +1637,7 @@ export default class Grove extends View {
     const day = i => { const [y, m, dd] = (d.days[i] ?? "").split("-"); return d.days[i] ? `${["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][+m - 1]} ${+dd}` : ""; };
     const chats = d.chats ?? [];
     const BADGES = [
-      ["First Steps", "Any adventure in 30 days", total > 0, "✦"], ["Full Team", "All three accounts explored", d.accounts.every(a => a.daily.some(x => x > 0)), "♣"],
+      ["First Steps", "Any adventure in 30 days", total > 0, "✦"], ["Full Team", "Every account explored", d.accounts.every(a => a.daily.some(x => x > 0)), "♣"],
       ["Steady Hands", "Active on 20 of 30 days", activeDays >= 20, "◆"], ["Week Streak", "7 floors in a row", best >= 7, "✸"],
       ["Marathon", "One chat ran 2 hours", chats.some(c => c.minutes >= 120), "⌛"], ["Big Haul", "20M points on one floor", Math.max(...perDay) >= 20e6, "♦"],
       ["Cartographer", "4 or more dungeons", d.projects.length >= 4, "⌖"], ["Helper Team", "10 helper runs", d.automated.sessions >= 10, "⚙"],
@@ -1050,6 +1668,8 @@ export default class Grove extends View {
         ["Normal", `It took ${topJob.minutes} minutes for ${topJob.project}.`]] : [["Normal", "The job board is empty for now."]],
       badges: [["Joyous", `We've earned ${earned} of ${BADGES.length} badges!`],
         nextBadge ? ["Determined", `Next up: ${nextBadge[0]}. ${nextBadge[1]}.`] : ["Joyous", "Every badge collected. We're legends!"]],
+      diff: [["Normal", "Give me two text files and I'll show what changed. Nothing is uploaded or saved."],
+        ["Determined", "Drop files here, type a path, or paste text from the clipboard."]],
     };
     const lines = LINES[tab] ?? LINES.team;
     const li = Math.min(this.dlgLine ?? 0, lines.length - 1), [mood, said] = lines[li];
@@ -1125,7 +1745,7 @@ export default class Grove extends View {
           .items_center().justify_center()
           .tooltip(`B${n - i}F · ${dayKey}\n${on ? fmt(v) + " points" : "No exploring"}` + d.accounts.filter(a => a.daily[i]).map(a => `\n${a.name} ${fmt(a.daily[i])}`).join("") + (i === deepest ? "\nDeepest floor ✦" : "") + (today ? "\nToday: the team is here" : ""))
           .when(on && w > 40, e => e.child(tx(i === deepest ? "✦" : `B${n - i}F`, 11, i === deepest ? GOLDT : SKY)))
-          .when(today, e => e.child(h_flex().absolute().top(-24).gap(1).children(["codex-a", "codex-b", "claude-pro"].map(id => portrait(MEMBER[id], 18))))));
+          .when(today, e => e.child(h_flex().absolute().top(-24).gap(1).children(d.accounts.slice(0, 4).map(a => portrait(MEMBER[a.id], 18))))));
       });
       body = v_flex().gap(12)
         .child(frame(v_flex().gap(8)
@@ -1153,6 +1773,8 @@ export default class Grove extends View {
             .child(cursor(sel))
             .child(v_flex().flex_1().min_w(0).child(tx(c.title, 15, WHITE).truncate()).child(tx(`Client: ${c.project} · ${c.account}${c.automated ? " · helper" : ""} · ${c.minutes} min`, 12, SKY).truncate()))
             .child(tx(g, 20, gc).w(60)).child(tx(fmt(c.tokens), 16, GOLDT).w(110)); })));
+    } else if (tab === "diff") {
+      body = this.diffBody(tx, frame, FONT, { GOLDT, SKY, HPC, RED, DIM, NAVY2, WHITE }, cx);
     } else {
       body = frame(v_flex().gap(10).child(tx(`${earned} of ${BADGES.length} badges earned`, 16, GOLDT))
         .child(h_flex().flex_wrap().gap(10).children(BADGES.map(([name, need, ok, glyph], k) =>
@@ -1176,10 +1798,88 @@ export default class Grove extends View {
       .when(Boolean(curtain), e => e.child(curtain));
   }
 
+  // ---- File Diff (Statistics): read-only, local, text only.
+  diffSet(side, text, name, cx) {
+    const D = this.diff; D.err = "";
+    if (text == null) D.err = `Could not read ${name}.`;
+    else if (text.includes("\0")) D.err = `${name} is not a text file.`;
+    else if (text.length > 2e6) D.err = `${name} is over 2 MB; the diff tool is limited to smaller text files.`;
+    else { D[side ? "b" : "a"] = text; D.name[side] = name; }
+    cx.notify();
+  }
+  diffLoad(side, path, cx) {
+    path = path.trim().replace(/^"|"$/g, "");
+    if (!path) return;
+    readTextFile(path).then(t => this.diffSet(side, t, path.split(/[\\/]/).pop(), cx)).catch(() => this.diffSet(side, null, path, cx));
+  }
+  diffPaste(side, cx) {   // read-only clipboard text via PowerShell; the host's own read API is not used
+    exec("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"], { timeout: 5000 })
+      .then(r => this.diffSet(side, r.stdout ? r.stdout.replace(/\r?\n$/, "") : null, "clipboard", cx))
+      .catch(() => this.diffSet(side, null, "clipboard", cx));
+  }
+  diffDrop(paths, cx) {
+    (paths ?? []).slice(0, 2).forEach((p, k) => { const side = paths.length > 1 ? k : (this.diff.a == null ? 0 : 1); this.diffLoad(side, p, cx); });
+  }
+  diffBody(tx, frame, FONT, C, cx) {
+    const t = theme(), D = this.diff, MAXROWS = 800;
+    const both = D.a != null && D.b != null;
+    const res = both ? (D.cache?.a === D.a && D.cache?.b === D.b ? D.cache.r : (D.cache = { a: D.a, b: D.b, r: diffLines(D.a, D.b) }).r) : null;
+    const slot = side => v_flex().flex_1().min_w(0).gap(6)
+      .child(tx(side ? "Second file (new)" : "First file (old)", 14, C.GOLDT))
+      .child(h_flex().gap(6).child(Input.new(this.diffPath[side]).h(32).px(10).flex_1().rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))
+        .child(this.button(`diff-load-${side}`, "Load", (_e, cx) => this.diffLoad(side, this.diffPath[side].value(), cx)))
+        .child(this.button(`diff-paste-${side}`, "Paste", (_e, cx) => this.diffPaste(side, cx))))
+      .child(tx(D[side ? "b" : "a"] == null ? "Empty" : `${D.name[side]} · ${D[side ? "b" : "a"].split(/\r?\n/).length} lines`, 12, D[side ? "b" : "a"] == null ? C.DIM : C.SKY));
+    const head = frame(v_flex().gap(10)
+      .child(h_flex().gap(14).items_start().child(slot(0)).child(slot(1)))
+      .child(h_flex().gap(8).items_center()
+        .child(this.button("diff-unified", "Unified", () => { D.mode = "unified"; }, D.mode === "unified"))
+        .child(this.button("diff-side", "Side by side", () => { D.mode = "side"; }, D.mode === "side"))
+        .child(this.button("diff-clear", "Clear", () => { D.a = D.b = null; D.name = ["", ""]; D.err = ""; this.diffPath.forEach(x => x.set_value("")); }))
+        .child(div().flex_1())
+        .child(tx("Local and read-only: files are only read, never uploaded or written. Text files up to 2 MB / 5,000 lines.", 12, C.DIM))), 12);
+    if (!both || res?.error || D.err) return v_flex().gap(12).on_drop(({ paths }) => this.diffDrop(paths, cx)).child(head)
+      .child(frame(tx(D.err || res?.error || "Drop two files here (or one at a time), type paths, or use Paste.", 14, D.err || res?.error ? C.RED : C.SKY), 12));
+    const { ops, added, removed, changed } = res;
+    const same = !added && !removed && !changed;
+    // Collapse long unchanged runs to a marker, keep 3 lines of context.
+    const items = []; let ln = [0, 0];
+    const keep = ops.map((o, k) => o[0] !== " " || ops.slice(Math.max(0, k - 3), k + 4).some(x => x[0] !== " "));
+    ops.forEach((o, k) => {
+      if (o[0] !== "+") ln[0]++; if (o[0] !== "-") ln[1]++;
+      if (keep[k]) items.push({ op: o[0], s: o[1], a: o[0] === "+" ? "" : ln[0], b: o[0] === "-" ? "" : ln[1] });
+      else if (items.at(-1)?.gap) items.at(-1).gap++; else items.push({ gap: 1 });
+    });
+    const col = op => op === "+" ? C.HPC : op === "-" ? C.RED : C.WHITE, bg = op => op === "+" ? "#14351F" : op === "-" ? "#3B1A22" : "#00000000";
+    const num = v => tx(String(v), 12, C.DIM).w(44).flex_none();
+    const rowU = r => r.gap ? h_flex().px(6).child(tx(`··· ${r.gap} unchanged line${r.gap > 1 ? "s" : ""} ···`, 12, C.DIM))
+      : h_flex().gap(6).px(6).bg(bg(r.op)).child(num(r.a)).child(num(r.b)).child(tx(r.op === " " ? " " : r.op, 14, col(r.op)).w(14).flex_none()).child(tx(r.s || " ", 14, col(r.op)).flex_1().min_w(0));
+    // Side by side: pair each removed block with the added block that follows it.
+    const sides = [];
+    for (let k = 0; k < items.length;) {
+      const r = items[k];
+      if (r.gap || r.op === " ") { sides.push(r); k++; continue; }
+      const dels = [], adds = [];
+      while (k < items.length && !items[k].gap && items[k].op !== " ") { (items[k].op === "-" ? dels : adds).push(items[k]); k++; }
+      for (let q = 0; q < Math.max(dels.length, adds.length); q++) sides.push({ l: dels[q], r: adds[q] });
+    }
+    const half = (x, op) => h_flex().flex_1().min_w(0).gap(6).px(6).bg(x ? bg(op) : "#00000000").child(num(x ? (op === "-" ? x.a : x.b) : ""))
+      .child(tx(x ? (x.s || " ") : " ", 14, col(op)).flex_1().min_w(0));
+    const rowS = r => r.gap ? rowU(r) : r.op === " " ? h_flex().child(half(r, " ")).child(half({ ...r, a: r.b }, " "))
+      : h_flex().child(half(r.l, "-")).child(half(r.r, "+"));
+    const list = (D.mode === "side" ? sides : items);
+    const shown = list.slice(0, MAXROWS);
+    return v_flex().gap(12).on_drop(({ paths }) => this.diffDrop(paths, cx)).child(head)
+      .child(frame(h_flex().gap(22).child(tx(`+ ${added} added`, 16, C.HPC)).child(tx(`− ${removed} removed`, 16, C.RED)).child(tx(`~ ${changed} changed`, 16, C.GOLDT))
+        .child(tx(same ? "The files are identical." : "Changed lines are counted once; they are not also in added or removed.", 12, C.DIM)), 12))
+      .child(frame(v_flex().gap(1).children(shown.map(D.mode === "side" ? rowS : rowU))
+        .when(list.length > MAXROWS, e => e.child(tx(`Showing the first ${MAXROWS} of ${list.length} rows.`, 12, C.GOLDT))), 8));
+  }
+
   // Fade to black, show the floor name, swap the section underneath, fade back in.
   floorTo(id, cx) {
     if ((this.statsTab ?? props()?.tab ?? "team") === id || this.floorFx) return;
-    const names = { team: ["Grove Base", 1], roster: ["Explorer Camp", 2], map: ["Ledger Woods", 3], dungeons: ["Project Caverns", 4], jobs: ["Job Board", 5], badges: ["Badge Hall", 6] };
+    const names = { team: ["Grove Base", 1], roster: ["Explorer Camp", 2], map: ["Ledger Woods", 3], dungeons: ["Project Caverns", 4], jobs: ["Job Board", 5], badges: ["Badge Hall", 6], diff: ["Diff Lab", 7] };
     const [name, f] = names[id] ?? ["Unknown", 1];
     this.floorFx = { name, floor: `B${f}F`, on: false }; cx.notify();
     cx.timer.after(20, cx => { this.floorFx.on = true; cx.notify(); });
@@ -1219,8 +1919,24 @@ export default class Grove extends View {
     run("tab.new", { name: coordinator ? `${p.name} · Lead` : `${p.name} · ${accountId}`, folder: p.path, argv });
   }
 
-  connect(id) {
-    run("tab.new", { name: `Connect ${this.data.accounts.find(a => a.id === id)?.name ?? "account"}`, argv: [PYTHON, SCRIPT, "login", id] });
+  connect(id, cx) {
+    // A tab can be hidden behind the shared split. Show one login terminal over it.
+    const name = `grove-login-${id}`;
+    const open = terminals().find(t => t.state === "live" && t.name === name);
+    if (open) return run("terminal.peek", { terminal: open.address });
+    if (this.connecting) return;
+    this.connecting = true;
+    cx.spawn(async () => {
+      try {
+        const space = spaces().find(s => s.active), tab = space.tabs.find(t => t.active);
+        const r = await hc(["run", "--bg", "--json", "--no-parent", "--name", name,
+          "--label", "herdr.space=" + space.id, "--label", "herdr.tab=" + tab.id,
+          "--", PYTHON, SCRIPT, "login", id]);
+        if (r.code !== 0) throw new Error(r.stderr || "Could not open sign-in");
+        run("terminal.peek", { terminal: JSON.parse(r.stdout).address });
+      } catch (e) { notify({ title: "Sign-in", body: String(e.message ?? e), level: "error" }); }
+      finally { this.connecting = false; }
+    });
   }
 
   add(cx) {
@@ -1234,14 +1950,15 @@ export default class Grove extends View {
 
   quota(w, width, stale, accent = GREEN) {
     const t = theme();
+    const expired = Boolean(w.resetsAt && w.resetsAt * 1000 <= Date.now());
     const left = Math.max(0, Math.min(100, 100 - w.used));
-    const color = stale ? t.dim : left <= 20 ? AMBER : accent;
+    const color = stale || expired ? t.dim : left <= 20 ? AMBER : accent;
     const name = w.minutes === 300 ? "5 hours" : w.minutes === 10080 ? "Weekly" : w.minutes ? `${w.minutes} min` : w.name;
     // Countdown to the reset, shown beside the name; the exact time is on hover (formatted by hand:
     // this runtime ignores toLocaleString options).
     const resets = w.resetsAt ? new Date(w.resetsAt * 1000) : null;
-    const mins = resets ? Math.max(0, Math.round((resets - Date.now()) / 60000)) : null;
-    const countdown = mins == null ? "" : mins <= 0 ? "resetting" : mins < 60 ? `resets in ${mins}m`
+    const mins = resets ? Math.max(0, Math.ceil((resets - Date.now()) / 60000)) : null;
+    const countdown = expired ? "Reset passed · pending" : stale ? "Reading stale" : mins == null ? "" : mins < 60 ? `resets in ${mins}m`
       : mins < 1440 ? `resets in ${Math.floor(mins / 60)}h ${mins % 60}m` : `resets in ${Math.floor(mins / 1440)}d ${Math.floor(mins % 1440 / 60)}h`;
     const h = resets?.getHours();
     const resetLabel = resets ? `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][resets.getDay()]} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][resets.getMonth()]} ${resets.getDate()}, ${h % 12 || 12}:${String(resets.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}` : "unknown";
@@ -1250,9 +1967,9 @@ export default class Grove extends View {
         .child(h_flex().gap(6).items_baseline().min_w(0).tooltip(`Resets ${resetLabel}`)
           .child(text(name, 10.5, t.muted).flex_none())
           .when(Boolean(countdown), e => e.child(text(`· ${countdown}`, 10, mins != null && mins < 60 ? GREEN : t.dim).truncate())))
-        .child(text(`${left.toFixed(0)}% left`, 11, color).font_medium()))
+        .child(text(stale || expired ? "Unknown" : `${left.toFixed(0)}% left`, 11, color).font_medium()))
       .child(div().w_full().h(4).rounded(2).bg(t.border)
-        .child(div().h(4).w(this.entered ? Math.max(1, width * left / 100) : 1).rounded(2).bg(color)
+        .child(div().h(4).w(this.entered && !stale && !expired ? Math.max(1, width * left / 100) : 0).rounded(2).bg(color)
           .transition("width", { duration: 420, easing: "ease-out" })));
   }
 
@@ -1264,17 +1981,23 @@ export default class Grove extends View {
     const unknown = a.remaining == null;
     const usable = connected && !a.duplicate && a.ready !== false;
     return v_flex().w_full().p(12).rounded(10).border_1().border_color(`${ACCOUNT_COLOR[a.id] ?? GREEN}88`).bg(t.surface).gap(2)
-      .child(h_flex().items_center().gap(8)
-        .child(image(a.provider === "claude" ? "icons/claude.svg" : "icons/codex.svg").size(18))
-        .child(text(a.name, 12.5).font_semibold().flex_1())
-        .child(this.pill(a.plan, t.dim))
+      .child(h_flex().items_center().gap(5).min_w(0)
+        .child(image(a.provider === "claude" ? "icons/claude.svg" : "icons/codex.svg").size(18).flex_none())
+        .child(text(a.name, 12.5).font_semibold().flex_none())
+        .child(text(connected ? a.email || "Email unavailable" : "", 10, t.muted).flex_1().min_w(0).truncate()
+          .tooltip(connected ? a.email || "Refresh account connection to read its email" : "Not connected"))
         .child(div().size(6).rounded(3).bg(working ? GREEN : connected ? t.dim : AMBER)))
+      .child(h_flex().child(this.pill(a.plan, t.dim)))
       .when(Boolean(a.duplicate), e => e.child(text("Same login as another account", 10.5, AMBER)))
       .when(a.ready === false, e => e.child(text(a.readyReason ?? "Setup required", 10.5, AMBER).mt(5)))
       .when(!connected, e => e.child(h_flex().mt(8).items_center().justify_between()
         .child(text(a.checkedAt ? "Not connected" : "Checking connection…", 10.5, t.dim))
-        .child(this.button(`connect-${a.id}`, "Connect", () => this.connect(a.id)))))
-      .when(connected && (a.windows ?? []).length > 0, e => e.children((a.windows ?? []).slice(0, 2).map(w => this.quota(w, width - 26, unknown, ACCOUNT_COLOR[a.id] ?? GREEN))))
+        .child(this.button(`connect-${a.id}`, "Connect", (_e, cx) => this.connect(a.id, cx)))))
+      .when(connected && (a.windows ?? []).length > 0, e => e.children((a.windows ?? []).slice(0, 2).map(w => {
+        const at = w.observedAt ?? a.quotaAt;
+        const stale = !at || Date.now() / 1000 - at > (this.data.quotaMaxAgeSeconds ?? 300);
+        return this.quota(w, width - 26, stale, ACCOUNT_COLOR[a.id] ?? GREEN);
+      })))
       .when(connected && !(a.windows ?? []).length, e => e.child(text("Usage not available yet", 11, t.dim).mt(9)
         .tooltip(a.message ?? "Usage becomes available after a response in a Grove Claude session.")))
       .child(h_flex().mt(8).items_center().justify_between()
@@ -1282,9 +2005,9 @@ export default class Grove extends View {
           .hover(s => s.text_color(t.foreground)).on_click((_e, cx) => this.menu("chats", { account: a.id }, 360, 320, cx))
           .child(`${chats.length} chat${chats.length === 1 ? "" : "s"}${working ? ` · ${working} working` : ""}  ▾`))
         .child(div().id(`new-${a.id}`).text_size(10.5).text_color(usable ? t.foreground : t.dim).cursor_pointer()
-          .on_click((_e, cx) => a.ready === false && a.setupTerminal ? run("agent.focus", { terminal: a.setupTerminal }) : usable ? this.menu("start", { account: a.id }, 340, 300, cx) : this.connect(a.id))
+          .on_click((_e, cx) => a.ready === false && a.setupTerminal ? run("agent.focus", { terminal: a.setupTerminal }) : usable ? this.menu("start", { account: a.id }, 340, 300, cx) : this.connect(a.id, cx))
           .child(usable ? "New chat  +" : "Sign in  ↗")))
-      .when(connected && unknown && (a.windows ?? []).length > 0, e => e.child(text("Last reading · refresh to confirm", 9.5, t.dim).mt(3)))
+      .when(connected && unknown && (a.windows ?? []).length > 0, e => e.child(text(a.provider === "claude" ? "Awaiting Claude usage reading" : "Refresh usage to confirm", 9.5, t.dim).mt(3)))
       .when(Boolean(a.probeError), e => e.child(text("Refresh unavailable", 9.5, AMBER).tooltip(a.probeError)));
   }
 
@@ -1360,51 +2083,67 @@ export default class Grove extends View {
     return all.find(x => x.id === shared(PET)) ?? all.find(x => x.id === "treecko") ?? all[0] ?? null;
   }
 
-  petScene() {
-    const sp = this.currentSpecies();
-    const needs = live().some(x => ["blocked", "error"].includes(chatState(x)));
-    if (!sp) return { file: "mods/grove/treecko-pixel-idle.webp", width: 80, height: 80 };
-    if (this.override === "attention" || (!this.override && needs)) { this.shownKey = null; return sp.attention; }
-    const k = sp.patrol.phases ? this.variant % sp.patrol.phases : 0;
-    const file = k ? sp.patrol.file.replace("patrol.webp", `patrol-p${k}.webp`) : sp.patrol.file;
-    if (this.shownKey !== file) { this.shownKey = file; this.shownSince = Date.now(); }
-    return { ...sp.patrol, file };
+  ensemble(chats = live()) {
+    const holders = roleHolders(this.data.roles, chats);
+    const team = (this.data.roles ?? []).filter(r => r.pokemon).map(role => ({ role,
+      sp: this.species().find(s => s.id === rolePet(role)),
+      chat: chats.find(c => holders[c.address] === role) })).filter(x => x.sp);
+    const routes = ledgeRoutes(team, this.width);
+    return team.map((entry, i) => ({ ...entry, route: routes[i], state: ledgeState(entry.chat) }));
   }
 
-  // Where the patrol is right now (centre x, facing, phase), from its baked segment timeline.
-  patrolNow(sp) {
-    const p = sp.patrol;
-    const dur = p.durationMs, step = p.phaseMs ?? 0;
-    const phase = ((this.variant % (p.phases ?? 1)) * step + Date.now() - (this.shownSince ?? Date.now())) % dur;
-    const seg = p.segments.find(s => phase >= s.startMs && phase < s.endMs) ?? p.segments[0];
-    const f = (phase - seg.startMs) / (seg.endMs - seg.startMs);
-    const x = seg.name === "crawl-right" ? p.leftCenter + (p.rightCenter - p.leftCenter) * f
-      : seg.name === "crawl-left" ? p.rightCenter - (p.rightCenter - p.leftCenter) * f
-      : seg.name.endsWith("right") && seg.name !== "turn-right" ? p.rightCenter
-      : seg.name === "turn-left" ? p.rightCenter : p.leftCenter;
-    const facing = seg.name === "crawl-right" || seg.name === "pause-right" ? 2 : seg.name === "crawl-left" || seg.name === "pause-left" ? 6 : 0;
-    return { phase, x, facing };
+  // Sample a native linear transition only at status changes/route endpoints, never every frame.
+  ledgePosition(motion) {
+    const f = motion.duration ? Math.max(0, Math.min(1, (Date.now() - motion.at) / motion.duration)) : 1;
+    return motion.from + (motion.x - motion.from) * f;
   }
 
-  // Click: play the chosen move where the Pokemon stands, then resume the patrol from that same spot.
-  wave(cx) {
-    const sp = this.currentSpecies();
-    if (!sp || this.frozen) return;
-    const move = sp.animations.find(m => m.name === shared(CLICK)) ?? sp.animations.find(m => m.name === "Pose") ?? sp.animations.find(m => m.name === "Hop");
-    if (!move) return;
-    const now = this.patrolNow(sp);
-    const idx = move.directions > 1 ? Math.min(now.facing, move.directions - 1) : 0;
-    const size = move.directionSizes?.[idx] ?? move;
-    this.frozen = { x: now.x, file: move.pathPattern ? move.pathPattern.replace("{direction}", idx) : move.file, width: size.width, height: size.height };
-    cx.notify();
-    cx.timer.after((move.durationMs ?? 1500) + 150, cx => {
-      const step = sp.patrol.phaseMs || 1000;
-      this.variant = Math.round(now.phase / step) % (sp.patrol.phases ?? 1);
-      this.lastWave = { stoppedAtMs: Math.round(now.phase), x: Math.round(now.x), resumedAtMs: this.variant * step, errorMs: Math.abs(Math.round(now.phase) - this.variant * step) };
-      this.shownKey = null;
-      this.frozen = null;
+  syncEnsemble(cx) {
+    this.ledge ??= {};
+    const team = this.ensemble();
+    const active = new Set(team.map(e => e.role.id));
+    for (const id of Object.keys(this.ledge)) if (!active.has(id)) delete this.ledge[id];
+    for (const { role, sp, route, state } of team) {
+      const key = [sp.id, state, route.low, route.high, route.rest].join("|");
+      const previous = this.ledge[role.id];
+      if (previous?.key === key) continue;
+      const x = previous ? Math.max(route.low, Math.min(route.high, this.ledgePosition(previous))) : route.rest;
+      const m = this.ledge[role.id] = { key, state, clipState: state, from: x, x, at: Date.now(), duration: 0, facing: "Down" };
+      const valid = () => this.ledge[role.id] === m;
+      const move = (to, cx) => {
+        m.from = this.ledgePosition(m); m.x = to; m.at = Date.now();
+        m.duration = Math.max(250, Math.abs(to - m.from) / route.speed * 1000);
+        m.facing = travelFacing(m.from, to); cx.notify();
+      };
+      if (state === "done") {
+        cx.timer.after(ledgeClip(sp, "done").durationMs ?? 500, cx => {
+          if (!valid()) return;
+          m.clipState = "posed"; cx.notify();
+        });
+      } else if (state === "idle") {
+        if (Math.abs(x - route.rest) > .5) {
+          m.clipState = "working";
+          cx.timer.after(16, cx => {
+            if (!valid()) return;
+            move(route.rest, cx);
+            cx.timer.after(m.duration, cx => { if (valid()) { m.clipState = "idle"; m.facing = "Down"; cx.notify(); } });
+          });
+        }
+      } else if (state === "working") {
+        let next = route.startIndex;
+        const advance = cx => {
+          if (!valid()) return;
+          if (Math.abs(m.x - route.points[next]) < 1) next = (next + 1) % route.points.length;
+          move(route.points[next], cx);
+          next = (next + 1) % route.points.length;
+          cx.timer.after(m.duration, advance);
+        };
+        m.facing = travelFacing(x, route.points[next]);
+        // One hashed start delay; only waypoint arrivals re-enter JS, GPUI paints each transition.
+        cx.timer.after(previous ? 16 : 16 + route.phase, advance);
+      }
       cx.notify();
-    });
+    }
   }
 
   // The chats waiting on a decision from you, most urgent first.
@@ -1417,13 +2156,14 @@ export default class Grove extends View {
   }
 
   openPicker() {
-    openOverlay({ mod: "grove", kind: "dialog", width: 600, height: 520, props: { view: "split-picker" } });
+    openOverlay({ mod: "grove", kind: "dialog", width: 720, height: 640, props: { view: "split-picker" } });
   }
 
   // Always-visible strip under the tabs: toggle chats in and out, pick an arrangement; the main area follows.
   layoutBar() {
     const t = theme();
     const chats = live();
+    const roles = roleHolders(this.data.roles, chats);
     const sel = (shared(SEL) ?? []).filter(a => chats.some(c => c.address === a));
     const on = Boolean(shared(SAVED));
     const preset = shared(PRESET) ?? "grid";
@@ -1451,12 +2191,11 @@ export default class Grove extends View {
           .child(text(i === 0 ? "★" : String(i + 1), 10.5, i === 0 ? GOLD : t.dim).flex_none())
           .child(div().size(7).rounded(4).bg(stateColor(chatState(chat))).flex_none())
           .when(needs, e => e.child(text("needs you", 10, AMBER).font_semibold().flex_none()))
-          .child(text(chatTitle(chat), 11, t.foreground).max_w(125).truncate()))
+          .child(text(agentTitle(chat, roles[chat.address]), 11, t.foreground).max_w(160).truncate()))
         .child(btn("out", "×", toggle(chat.address), "Remove from view"));
     };
-    const MAXCHIPS = 5;
     const ordered = groupAgents(chats).filter(c => !on || !sel.includes(c.address));
-    const allChips = (on ? [...sel.map((a, i) => viewChip(chats.find(c => c.address === a), i))] : []).concat(ordered.map(chat => {
+    const chips = on ? sel.map((a, i) => viewChip(chats.find(c => c.address === a), i)) : ordered.map(chat => {
       const picked = sel.includes(chat.address);
       const color = ACCOUNT_COLOR[label(chat, "account")] ?? GREEN;
       return h_flex().id(`strip-${chat.address}`).flex_none().h(26).px(9).gap(6).items_center().rounded(13).cursor_pointer()
@@ -1464,12 +2203,8 @@ export default class Grove extends View {
         .hover(s => s.bg(t.raised)).on_click(toggle(chat.address))
         .child(div().size(7).rounded(4).bg(stateColor(chatState(chat))))
         .when(["blocked", "error"].includes(chatState(chat)), e => e.child(text("needs you", 10, AMBER).font_semibold().flex_none()))
-        .child(text(chatTitle(chat), 11, picked ? t.foreground : t.muted).max_w(170).truncate());
-    }));
-    const chips = allChips.slice(0, MAXCHIPS);
-    if (allChips.length > MAXCHIPS) chips.push(div().id("strip-overflow").flex_none().h(26).px(10).flex().items_center().rounded(13).cursor_pointer()
-      .border_1().border_color(t.border).bg(t.surface).text_size(11).text_color(t.muted).hover(s => s.bg(t.raised))
-      .tooltip("Show every chat and choose which are on screen").on_click(() => this.openPicker()).child(`+${allChips.length - MAXCHIPS} more ▾`));
+        .child(text(agentTitle(chat, roles[chat.address]), 11, picked ? t.foreground : t.muted).max_w(170).truncate());
+    });
     const presets = [["single", "▢", "Single"], ["rows", "☰", "Stack"], ["cols", "◫", "Side"], ["grid", "⊞", "Grid"], ["main-left", "◧", "Main L"], ["main-top", "⬒", "Main T"], ["center", "◈", "Center"]];
     const ghost = (id, title, tip, fn) => h_flex().id(id).flex_none().h(28).px(10).gap(5).items_center().rounded(8).cursor_pointer().text_size(11)
       .bg(t.raised).border_1().border_color(t.border).text_color(t.muted)
@@ -1499,7 +2234,7 @@ export default class Grove extends View {
       .child(ghost("strip-free", "✥ Free panes", "Turn these chats into real panes you can drag, swap and resize",
         () => freePanes(sel.length ? sel : groupAgents(chats).slice(0, 4).map(c => c.address), preset)))
       .child(ghost("strip-layouts", "☷ Layouts ▾", "Saved arrangements", () => this.openLayouts()))
-      .child(ghost("strip-more", "⇅ Order", "Choose and order the chats on screen", () => this.openPicker()));
+      .child(ghost("strip-more", `Choose terminals (${on ? sel.length : 1})`, "Choose which terminals are shown; edits apply only when you click Open", () => this.openPicker()));
   }
 
   splitBar() {
@@ -1516,8 +2251,11 @@ export default class Grove extends View {
   splitPicker(cx) {
     const t = theme();
     const chats = live();
+    const roles = roleHolders(this.data.roles, chats);
     const toggle = a => (_e, cx) => { this.sel = this.sel.includes(a) ? this.sel.filter(x => x !== a) : [...this.sel, a]; cx.notify(); };
-    const rows = chats.map(chat => {
+    const selectedOrder = new Map(this.sel.map((a, i) => [a, i]));
+    const ordered = [...chats].sort((a, b) => (selectedOrder.get(a.address) ?? chats.length) - (selectedOrder.get(b.address) ?? chats.length));
+    const rows = ordered.map(chat => {
       const n = this.sel.indexOf(chat.address) + 1;
       const acct = this.data.accounts.find(a => a.id === label(chat, "account"));
       const proj = this.data.projects.find(p => p.id === label(chat, "project"));
@@ -1526,12 +2264,12 @@ export default class Grove extends View {
         .child(div().size(20).rounded(10).flex().items_center().justify_center().text_size(10.5).border_1().border_color(n ? GREEN : t.border)
           .text_color(n ? GREEN : t.dim).child(n ? String(n) : ""))
         .child(div().size(6).rounded(3).bg(stateColor(chatState(chat))))
-        .child(v_flex().flex_1().min_w(0).gap(2).child(text(chatTitle(chat), 11.5).truncate())
-          .child(text(`${acct?.name ?? "Unassigned"} · ${proj?.name ?? "No project"} · ${chatState(chat)}`, 10, t.dim).truncate()));
+        .child(v_flex().flex_1().min_w(0).gap(2).child(text(agentTitle(chat, roles[chat.address]), 11.5).truncate())
+          .child(text(`${acct?.name ?? "Unassigned"} · ${proj?.name ?? "No project"} · ${chatState(chat)} · ${chat.address}`, 10, t.dim).truncate()));
     });
     return v_flex().size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground)
       .child(text("Split view", 16).font_semibold())
-      .child(text("Pick chats in the order you want them, then an arrangement.", 11, t.dim))
+      .child(text(`${this.sel.length} selected. Pick terminals in order, then an arrangement. For six terminals, use Grid 3-wide or Grid 2-wide.`, 11, t.dim))
       .child(h_flex().gap(8)
         .child(this.button("split-working", "Select working", (_e, cx) => { this.sel = chats.filter(x => chatState(x) === "working").map(x => x.address); cx.notify(); }))
         .child(this.button("split-all", "Select all", (_e, cx) => { this.sel = chats.map(x => x.address); cx.notify(); }))
@@ -1553,81 +2291,118 @@ export default class Grove extends View {
     openOverlay({ mod: "grove", kind: "dialog", width: 780, height: 760, props: { view: "pet-library", ...preview } });
   }
 
-  // Click-to-wave and right-click-to-browse, attached to real controls (the heading and footer) because
-  // the transparent patrol overlay must not swallow clicks meant for the controls underneath it.
+  // Agent names and routing always come from roles.json, independent of the sprites.
   petClicks(el) {
-    return el.cursor_pointer()
-      .on_click((_e, cx) => this.wave(cx))
-      .on_mouse_down("right", () => this.petMenu());
+    return el.cursor_pointer().on_click(() => this.petMenu()).on_mouse_down("right", () => this.petMenu());
   }
 
-  // Zero layout height: drawn absolutely just above the dock's top edge, no handlers so clicks pass through.
-  patrol() {
-    const scene = this.petScene();
-    const f = this.frozen;
-    const k = scaleNow();
-    if (f) {
-      const h = Math.max(px(scene.height), px(f.height));
-      return div().absolute().left(0).top(-h).w_full().h(h).flex().justify_center()
-        .child(div().relative().w(px(240)).h(h).child(image(f.file).absolute().left(Math.round((f.x - f.width / 2) * k)).top(h - px(f.height)).w(px(f.width)).h(px(f.height))));
-    }
-    return div().absolute().left(0).top(-px(scene.height)).w_full().h(px(scene.height)).flex().items_end().justify_center()
-      .child(image(scene.file).w(px(scene.width)).h(px(scene.height)));
+  // Zero layout height; moving sprite-sized hit targets cross in a stable status-based depth order.
+  patrol(team = this.ensemble()) {
+    const height = 60;
+    const ordered = [...team].sort((a, b) => ledgeDepth(a.state) - ledgeDepth(b.state));
+    return div().absolute().left(0).top(-height).w_full().h(height).children(ordered.map(({ role, sp, chat, route, state }) => {
+      const m = this.ledge?.[role.id];
+      const clipState = m?.state === state ? m.clipState : state;
+      const clip = ledgeClip(sp, clipState);
+      const facing = clipState === "working" ? m?.facing ?? "Down" : "Down";
+      const direction = ledgeDirection(clip, facing);
+      const size = clip.directionSizes?.[direction] ?? clip;
+      const file = clip.pathPattern ? clip.pathPattern.replace("{direction}", direction) : clip.file;
+      const w = size.width / 2, h = size.height / 2;
+      // A directional clip has its own native image identity, so a turn cannot retain the old WebP.
+      const body = image(file).id(`ledge-image-${role.id}-${file}`).w(w).h(h)
+        .opacity(state === "offline" ? .3 : state === "error" ? .45 : 1);
+      return div().id(`ledge-route-${role.id}`).absolute().left(m?.x ?? route.rest).top(0).h(height)
+        .transition("left", { duration: m?.duration ?? 0, easing: "linear" })
+        .child(div().id(`ledge-body-${role.id}`).absolute().left(-w / 2).bottom(0).w(w).h(h).child(body)
+          .tooltip(`${sp.name} ? ${role.title}\n${(role.responsibilities ?? []).join("\n")}\n${STATE_LABEL[state] ?? state}`)
+          .when(Boolean(chat), e => e.cursor_pointer().on_click(() => this.focusChat(chat)))
+          .on_mouse_down("right", () => this.petMenu({ species: sp.id, role: role.id }))
+          .when(state === "blocked", e => e.child(div().absolute().right(0).top(0).size(4).rounded(2).bg(AMBER)))
+          .when(state === "idle" && clipState === "idle", e => e.child(text("zzz", 7, theme().dim).absolute().right(0).top(0))));
+    }));
+  }
+
+  scrollAgents(direction, cx) {
+    const handle = this.agentsScroll, count = live().length;
+    if (!handle || !count) return;
+    const rowHeight = handle.content_size().height / count;
+    if (!rowHeight) return;
+    const y = handle.offset().y;
+    const index = direction < 0 ? Math.floor(y / rowHeight) - 1 : Math.floor((y + handle.viewport_size().height) / rowHeight);
+    handle.scroll_to_item(Math.max(0, Math.min(count - 1, index)));
+    cx.notify();
   }
 
   activity() {
     const t = theme();
-    const chats = groupAgents(live());
-    const main = mainAgent(live());
+    const current = live();
+    const held = roleHolders(this.data.roles, current);
+    const permanent = (this.data.roles ?? []).map(r => current.find(c => held[c.address] === r)).filter(Boolean);
+    const others = groupAgents(current.filter(c => !held[c.address]));
+    // The list is the roles (one row each, with their logins). Every other chat hides behind one toggle.
+    const chats = [...permanent, ...(this.agentsAll ? others : [])];
+    const main = mainAgent(chats);
     const count = st => chats.filter(x => chatState(x) === st).length;
     const needs = count("blocked") + count("error");
     const head = [needs ? `${needs} need${needs === 1 ? "s" : ""} you` : "", count("working") ? `${count("working")} working` : "", count("done") ? `${count("done")} done` : "", count("idle") ? `${count("idle")} idle` : ""].filter(Boolean).join(" · ");
-    const LIMIT = 5, all = Boolean(this.agentsAll) && chats.length > LIMIT;
-    const shown = all ? chats : chats.slice(0, LIMIT);
+    const LIMIT = 7, all = Boolean(this.agentsAll) && others.length > 0;
     const toggle = label => div().id("agents-toggle").px(8).py(5).text_size(10.5).text_color(t.muted).cursor_pointer().hover(s => s.text_color(t.foreground))
       .on_click((_e, cx) => { this.agentsAll = !this.agentsAll; cx.notify(); }).child(label);
-    const rows = shown.map(x => this.chatRow(x, false, main && x.address === main.address));
-    return v_flex().flex_none().relative().child(this.patrol()).when(chats.length > 0, e => e.child(v_flex().rounded(12).bg(t.surface).px(4).pb(6).gap(1)
+    const roster = this.roster(chats);
+    const rows = chats.map(x => this.chatRow(x, false, main && x.address === main.address, roster).flex_none());
+    return v_flex().flex_none().relative().child(this.patrol(this.ensemble(current))).when(chats.length > 0, e => e.child(v_flex().rounded(12).bg(t.surface).px(4).pb(6).gap(1)
       .border_1().border_color(needs ? AMBER : t.border)
       .child(this.petClicks(div().id("pet-heading").tooltip("Click to wave · right-click to switch or browse")).child(text(`◆ AGENTS · ${head}`, 9.5, needs ? AMBER : t.dim).font_semibold().px(8).py(4)))
-      .child(all ? v_flex().id("agents-scroll").max_h(420).overflow_y_scrollbar().gap(1).children(rows) : v_flex().gap(1).children(rows))
-      .when(chats.length > LIMIT, e => e.child(toggle(all ? "Show less ▴" : `View all ${chats.length} ▾`)))));
+      .child(div().relative().flex_none()
+        .child(v_flex().id("agents-scroll").flex_none().min_h(0).max_h(all ? 420 : 260)
+          .when(chats.length > LIMIT, e => e.h(all ? 420 : 260)).overflow_y_scroll().track_scroll(this.agentsScroll).gap(1).children(rows))
+        .child(Scrollbar.vertical("agents-scroll").absolute().inset_0().mode("always")))
+      .when(others.length > 0 || chats.length > LIMIT, e => e.child(h_flex().items_center().justify_between()
+        .child(toggle(all ? "Hide other chats ▴" : `Other chats (${others.length}) ▾`))
+        .child(h_flex().gap(2).children([-1, 1].map(direction => div().id(direction < 0 ? "agents-up" : "agents-down")
+          .px(7).py(5).text_size(12).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.input))
+          .tooltip(direction < 0 ? "Scroll agents up" : "Scroll agents down").child(direction < 0 ? "↑" : "↓")
+          .on_click((_e, cx) => this.scrollAgents(direction, cx)))))))));
   }
 
   // One Pokemon per chat (auto-assigned, click to change); its animation follows the chat's state.
   // Each agent gets its own Pokemon: saved choice first, otherwise the first species nobody else has.
-  petMap() {
+  petMap(list = live(), held = roleHolders(this.data?.roles, list)) {
     const all = this.species();
     const saved = shared(CHATPETS) ?? {};
-    const chats = [...live()].sort((x, y) => String(x.address).localeCompare(String(y.address), undefined, { numeric: true }));
+    const chats = [...list].sort((x, y) => String(x.address).localeCompare(String(y.address), undefined, { numeric: true }));
     const out = {}, used = new Set([(this.currentSpecies()?.id ?? "treecko"), ...(this.data?.roles ?? []).map(rolePet)]);
-    const held = roleHolders(this.data?.roles, chats);
     for (const c of chats) if (held[c.address]) { out[c.address] = rolePet(held[c.address]); used.add(out[c.address]); }
     for (const c of chats.filter(temporaryHelper)) {   // helpers pick before new ordinary chats, so those can't take their pet
-      if (out[c.address]) continue;
+      if (held[c.address] || out[c.address]) continue;
       // Pseudo-random but deterministic from the address: stable across every view, with no shared writes during render.
       const h = [...String(c.address)].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
       const pick = all.map((_, i) => all[(h + i) % all.length]).find(x => !used.has(x.id));
       if (pick) { out[c.address] = pick.id; used.add(pick.id); }
     }
     for (const c of chats) {                       // keep valid, non-duplicate choices
-      if (out[c.address]) continue;
+      if (held[c.address] || out[c.address]) continue;
       if (temporaryHelper(c)) continue;           // helpers borrow a free pet only while live
       const id = saved[c.address];
       if (all.some(x => x.id === id) && !used.has(id)) { out[c.address] = id; used.add(id); }
     }
     for (const c of chats) {                       // ordinary chats cannot take a live helper's pet
       if (temporaryHelper(c)) continue;
-      if (out[c.address]) continue;
+      if (held[c.address] || out[c.address]) continue;
       const free = all.find(x => !used.has(x.id));
       if (free) { out[c.address] = free.id; used.add(free.id); }
     }
     return out;
   }
 
-  petMapHas(chat) { return live().some(c => String(c.address) === String(parentOf(chat))); }
-
-  chatPetId(chat) { return this.petMap()[chat.address] ?? null; }
+  // Read the native lists once per roster, including expanded views.
+  roster(chats = live()) {
+    const roles = roleHolders(this.data?.roles, chats);
+    const pets = this.petMap(chats, roles);
+    const titles = Object.fromEntries(agents().map(a => [a.address, a.title]));
+    return { roles, pets, titles, nicks: shared(NICK) ?? {}, pins: pinnedKeys(), chats };
+  }
 
   roleOf(chat) { return roleHolders(this.data?.roles, live())[chat.address] ?? null; }
 
@@ -1639,9 +2414,8 @@ export default class Grove extends View {
     else run("agent.focus", { terminal: chat.address });
   }
 
-  chatPet(chat) {
+  chatPet(chat, sp, role) {
     const all = this.species();
-    const sp = all.find(x => x.id === this.chatPetId(chat));
     if (!sp) return div().size(6).rounded(3).bg(stateColor(chatState(chat)));
     const clip = sp.animations.find(a => a.name === STATE_MOVE[chatState(chat)]) ?? sp.animations.find(a => a.name === "Idle") ?? sp.patrol;
     const small = scaleNow() < 1;
@@ -1649,50 +2423,85 @@ export default class Grove extends View {
     const d = small ? { w: px(clip.width), h: px(clip.height) } : fit(clip.width, clip.height, 48);
     const next = all[(all.indexOf(sp) + 1) % all.length].id;
     return div().id(`pet-of-${chat.address}`).w(box).h(box).flex_none().flex().items_end().justify_center().cursor_pointer()
-      .tooltip(this.roleOf(chat) ? `${sp.name} · ${this.roleOf(chat).title}` : temporaryHelper(chat) ? `${sp.name} · temporary helper` : `${sp.name} · click to switch Pokémon`)
+      .tooltip(role ? `${sp.name} · right-click to customize` : temporaryHelper(chat) ? `${sp.name} · temporary helper` : `${sp.name} · click to switch Pokémon`)
+      .when(Boolean(role), e => e.on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.petMenu({ species: sp.id, role: role.id });
+      }))
       .on_click((_e, cx) => { if (this.roleOf(chat) || temporaryHelper(chat)) return; setShared(CHATPETS, { ...this.petMap(), [chat.address]: next }); cx.notify(); })
       .child(image(clip.file).w(d.w).h(d.h));
   }
 
-  chatRow(chat, assignable = false, isMain = false) {
+  chatRow(chat, assignable = false, isMain = false, roster = this.roster()) {
     const t = theme();
     const p = this.data.projects.find(p => p.id === label(chat, "project"));
     const a = this.data.accounts.find(a => a.id === label(chat, "account"));
     const status = chatState(chat);
-    const sp = this.species().find(x => x.id === this.chatPetId(chat));
-    const sub = Boolean(parentOf(chat)) && this.petMapHas(chat);
-    const role = this.roleOf(chat);
+    const sp = this.species().find(x => x.id === roster.pets[chat.address]);
+    const sub = Boolean(parentOf(chat)) && roster.chats.some(c => c.address === parentOf(chat));
+    const role = roster.roles[chat.address];
+    const title = roster.nicks[chat.address] || roster.titles[chat.address] || chat.title || chat.name || chat.address;
+    const pinned = roster.pins.includes(pinKey(chat));
     return h_flex().gap(9).items_center().py(6).px(8).rounded(7).hover(s => s.bg(t.raised))
       .when(sub, e => e.ml(14))
       .when(status === "blocked" || status === "error", e => e.bg("#3A2E14").border_1().border_color(AMBER))
-      .child(this.chatPet(chat))
+      .child(this.chatPet(chat, sp, role))
       .child(v_flex().flex_1().min_w(0).gap(3).id(`chat-${chat.address}`).cursor_pointer().on_click(() => this.focusChat(chat))
-        .when(Boolean(role), e => e.tooltip(`${sp?.name ?? ""} · ${role.title}\n${role.responsibilities.map(x => `• ${x}`).join("\n")}\nNow: ${chatTitle(chat)}`))
+        .when(Boolean(role), e => e.tooltip(`${sp?.name ?? ""} · ${role.title}\n${role.responsibilities.map(x => `• ${x}`).join("\n")}\nNow: ${title}`))
         .on_mouse_down("right", () => openOverlay({ mod: "grove", kind: "dialog", width: 420, height: 190, props: { view: "nickname", address: chat.address, current: (shared(NICK) ?? {})[chat.address] ?? "" } }))
         .child(h_flex().gap(6).items_baseline()
           .when(isMain, e => e.child(text("★", 11, GOLD).flex_none().tooltip("Main agent")))
           .when(Boolean(sp), e => e.child(text(sp.name, 11.5, ACCOUNT_COLOR[label(chat, "account")] ?? GREEN).font_semibold().flex_none()))
-          .child(text(`${temporaryHelper(chat) ? "↳ temporary helper · " : sub ? (chat.parent ? "↳ sub-agent · " : "↳ worker · ") : ""}${role ? role.title : chatTitle(chat)}`, 11, role ? t.foreground : t.muted).truncate()))
+          .child(text(`${temporaryHelper(chat) ? "↳ temporary helper · " : sub && !role ? (chat.parent ? "↳ sub-agent · " : "↳ worker · ") : ""}${role ? role.title : title}`, 11, role ? t.foreground : t.muted).truncate()))
         .child(h_flex().gap(5).child(text(STATE_LABEL[status] ?? status, 10, stateColor(status)).font_semibold().flex_none())
-          .child(text(`· ${a?.name ?? "Unassigned"} · ${p?.name ?? "No project"}`, 10, t.dim).truncate())))
-      .child(div().id(`pin-${chat.address}`).cursor_pointer().text_size(10).text_color(isPinned(chat) ? GOLD : t.dim).hover(s => s.text_color(t.foreground))
-        .tooltip(isPinned(chat) ? "Pinned as main · click to unpin" : "Pin as the main chat: always first, stays main").on_click((_e, cx) => { setPin(chat, !isPinned(chat)); cx.notify(); }).child(isPinned(chat) ? "pinned" : "pin"))
+          .child(text(`· ${a?.name ?? "Unassigned"} · ${p?.name ?? "No project"}`, 10, t.dim).truncate()))
+        .when((role?.logins?.length ?? 0) > 1, e => e.child(h_flex().gap(4).children(role.logins.map(id => {
+          const acct = this.data.accounts.find(x => x.id === id), here = id === label(chat, "account");
+          const queued = this.data.pendingSwitches?.[chat.address] === id && !here;
+          return div().id(`login-${chat.address}-${id}`).px(6).py(1).rounded(8).text_size(9.5).border_1()
+            .border_color(here ? (ACCOUNT_COLOR[id] ?? GREEN) : t.border).text_color(here ? t.foreground : t.dim).cursor_pointer()
+            .tooltip(here ? `${acct?.name ?? id}: current login` : `Switch this agent to ${acct?.name ?? id}`)
+            .on_click((_e, cx) => { cx.stop_propagation(); if (!here) this.switchProvider(chat, id, cx); })
+            .child(queued ? `${acct?.name ?? id}…` : acct?.name ?? id);
+        })))))
+      .child(div().id(`pin-${chat.address}`).cursor_pointer().text_size(10).text_color(pinned ? GOLD : t.dim).hover(s => s.text_color(t.foreground))
+        .tooltip(pinned ? "Pinned as main · click to unpin" : "Pin as the main chat: always first, stays main").on_click((_e, cx) => { setPin(chat, !isPinned(chat)); cx.notify(); }).child(pinned ? "pinned" : "pin"))
       .child(div().id(`peek-${chat.address}`).cursor_pointer().text_size(10).text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Peek at this terminal without moving panes")
         .on_click(() => run("terminal.peek", { terminal: chat.address })).child("peek"))
       .when(assignable, e => e.child(div().id(`assign-${chat.address}`).cursor_pointer().text_size(11).text_color(GREEN)
         .on_click((_e, cx) => this.menu("assign", { terminal: chat.address }, 320, 300, cx)).child("Project ▾")));
   }
 
+  agentify(cx) {
+    if (this.waking) return;
+    this.waking = true;
+    this.wakeError = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const { terminal, reused } = await this.api(["agentify"]);
+        if (reused && (!shared(SAVED) || (shared(SEL) ?? []).includes(terminal))) run("pane.focus", { terminal });
+        else pullChat(terminal);
+      } catch (e) { this.wakeError = String(e.message); }
+      finally { this.waking = false; cx.notify(); }
+    });
+  }
+
   sidebar(cx) {
     const t = theme();
     const active = this.data.projects.filter(p => p.status !== "done");
+    const activeCount = active.filter(p => p.status === "active").length;
     return v_flex().size_full().min_h(0).bg(t.chrome).text_color(t.foreground).px(12).pb(10)
       .child(h_flex().h(54).flex_none().items_center().gap(8)
-        .child(this.facePortrait())
+        .child(div().id("grove-portrait").flex_none().cursor_pointer().tooltip("Customize the Grove portrait")
+          .on_click(() => this.petMenu({ tab: "faces" })).child(this.facePortrait()))
         .child(v_flex().gap(1).flex_1().child(text("Grove", 18).font_semibold()).child(text("YOUR AGENT WORKSPACE", 9, GOLD)))
         .child(div().id("grove-settings").text_size(15).text_color(t.dim).cursor_pointer().child("⚙")
           .on_click(() => run("app.settings", { section: "look" }))))
       .child(v_flex().id("grove-sidebar-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(10).pb(56)
+        .child(this.tile("open-conversation", "▤", "Grove Chat", "Talk to Treecko", GREEN, () => this.openConversation()))
+        .child(this.button("agentify", this.waking ? "Finding Treecko…" : "Wake or focus Treecko", (_e, cx) => this.agentify(cx), true))
+        .when(Boolean(this.wakeError), e => e.child(text(this.wakeError, 11, AMBER)))
         .child(this.heading("CONNECTED ACCOUNTS", this.refreshButton("refresh-usage", "Refresh")))
         .children(this.data.accounts.map(a => this.accountCard(a, this.width - 24)))
         .child(h_flex().mt(8).justify_between().items_center().child(text("◆ PROJECTS", 10.5, GOLD).font_semibold())
@@ -1700,7 +2509,7 @@ export default class Grove extends View {
         .children(active.map(p => this.projectCard(p, true)))
         .child(v_flex().gap(8).mt(4)
           .child(h_flex().gap(8)
-            .child(this.tile("open-tracker", "▦", "Project tracker", `${active.length} active · capacity`, GREEN, () => this.openTracker()))
+            .child(this.tile("open-tracker", "▦", "Project tracker", `${activeCount} active · capacity`, GREEN, () => this.openTracker()))
             .child(this.tile("open-images", "◩", "Send image", "Paste, preview, send", "#F79BBE", () => this.openImages())))
           .child(h_flex().gap(8)
             .child(this.tile("open-split", "⊞", "Split view", `${live().length} live chat${live().length === 1 ? "" : "s"}`, "#8FB8F0", () => this.openPicker()))
@@ -1711,7 +2520,7 @@ export default class Grove extends View {
         .when(Boolean(this.error), e => e.child(text(this.error, 10.5, AMBER))))
       .child(div().pt(4).child(this.activity()))
       .child(this.petClicks(h_flex().id("pet-footer")).h(28).items_center().justify_between()
-        .child(text("● Ponytail required", 10, GREEN).tooltip("All Codex coding sessions launched by Grove must apply Ponytail."))
+        .child(this.data.ponytail ? text("● Ponytail required", 10, GREEN).tooltip("All Codex coding sessions launched by Grove must apply Ponytail.") : text(""))
         .child(text("2 workers max", 10, t.dim)));
   }
 
@@ -1772,7 +2581,56 @@ export default class Grove extends View {
     const sp = this.currentSpecies();
     const list = sp?.portraits ?? [];
     const face = list.find(f => f.name === shared(FACE)) ?? list.find(f => f.name === "Normal") ?? list[0];
-    return face ? image(face.file).w(40).h(40).flex_none() : div().w(40).h(40);
+    return face ? image(face.file).id(`grove-face-${face.file}`).w(40).h(40).flex_none() : div().w(40).h(40);
+  }
+
+  selectPortrait(sp, expression) {
+    const faces = sp.portraits ?? [];
+    const face = faces.find(f => f.name === expression) ?? faces.find(f => f.name === "Normal") ?? faces[0];
+    if (!face) throw new Error("This Pokémon has no portrait available.");
+    this.previewSpecies = sp.id;
+    this.petFace = face.name;
+    setShared(PET, sp.id);
+    setShared(FACE, face.name);
+  }
+
+  randomizeCompanions(roles, cx) {
+    if (this.randomizing || this.adding) return;
+    const excluded = new Set([this.currentSpecies()?.id, ...(this.data.roles ?? []).map(rolePet)].filter(Boolean));
+    const picks = { ...(shared(ROLE_SPRITES) ?? {}) };
+    this.randomizing = true;
+    this.randomResult = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        let last, reused = 0;
+        for (const role of roles.length ? roles : [null]) {
+          this.randomResult = role ? `Picking a sprite for ${agentTitle(null, role)}…` : "Picking a new portrait…";
+          cx.notify();
+          const args = ["pet-random", ...excluded];
+          if (!role) args.push("--previous-face", shared(FACE) ?? "Normal");
+          last = await this.api(args);
+          excluded.add(last.id);
+          if (role) picks[role.id] = last.id;
+          if (last.fallback) reused++;
+        }
+        await this.reloadNow();
+        if (roles.length) setShared(ROLE_SPRITES, picks);
+        else {
+          this.selectPortrait(this.species().find(s => s.id === last.id), last.face);
+          this.tab = "faces";
+        }
+        this.previewSpecies = last.id;
+        this.petMove = this.petDir = null;
+        if (roles.length) this.petFace = null;
+        this.randomResult = reused ? `Updated. ${reused} used an installed sprite because a new download was unavailable.` : "Pokémon updated.";
+      } catch (e) {
+        this.randomResult = String(e.message ?? e);
+      } finally {
+        this.randomizing = false;
+        cx.notify();
+      }
+    });
   }
 
   petSearch(cx) {
@@ -1784,11 +2642,17 @@ export default class Grove extends View {
     const q = (this.search.value() ?? "").trim().toLowerCase();
     const rows = (this.dex ?? []).filter(r => !q || r.name.toLowerCase().includes(q) || r.number.includes(q) || String(Number(r.number)) === q).slice(0, 60);
     const choose = r => (_e, cx) => {
-      if (r.built && this.species().some(x => x.id === r.id)) { setShared(PET, r.id); cx.notify(); return; }
-      if (this.adding) return;
+      if (this.adding || this.randomizing) return;
+      const installed = this.species().find(x => x.id === r.id);
+      if (installed) { this.selectPortrait(installed, shared(FACE)); cx.notify(); return; }
       this.adding = r.id; this.addError = ""; cx.notify();
       cx.spawn(async cx => {
-        try { await this.api(["pet-add", r.id]); r.built = true; await this.reloadNow(); setShared(PET, r.id); }
+        try {
+          await this.api(["pet-add", r.id]);
+          r.built = true;
+          await this.reloadNow();
+          this.selectPortrait(this.species().find(x => x.id === r.id), shared(FACE));
+        }
         catch (e) { this.addError = String(e.message); }
         this.adding = null; cx.notify();
       });
@@ -1807,7 +2671,9 @@ export default class Grove extends View {
   petLibrary(cx) {
     const t = theme();
     const all = this.species();
-    const sp = this.currentSpecies();
+    const roles = (this.data.roles ?? []).filter(r => r.pokemon);
+    const selectedRole = roles.find(r => r.id === props()?.role);
+    const sp = all.find(s => s.id === (this.previewSpecies ?? props()?.species)) ?? this.currentSpecies();
     this.tab ??= props()?.tab ?? "moves";
     this.petMove ??= props()?.move;
     this.petDir ??= props()?.direction;
@@ -1829,8 +2695,16 @@ export default class Grove extends View {
     } else if (face) preview = image(face.file).w(160).h(160);
     const items = isMoves ? moves : faces;
     const chosen = isMoves ? move?.name : face?.name;
-    const pick = name => (_e, cx) => { if (isMoves) { this.petMove = name; this.petDir = null; } else this.petFace = name; cx.notify(); };
-    const chooseSpecies = x => (_e, cx) => { setShared(PET, x.id); this.petMove = null; this.petFace = null; this.petDir = null; cx.notify(); };
+    const pick = name => (_e, cx) => {
+      if (isMoves) { this.petMove = name; this.petDir = null; }
+      else this.selectPortrait(sp, name);
+      cx.notify();
+    };
+    const chooseSpecies = x => (_e, cx) => {
+      this.selectPortrait(x, shared(FACE));
+      this.petMove = this.petDir = null;
+      cx.notify();
+    };
     const portraitOf = x => (x.portraits ?? []).find(f => f.name === "Normal") ?? (x.portraits ?? [])[0];
     const avatar = (x, size) => { const pf = portraitOf(x); return div().size(size).flex_none().rounded(size / 2).overflow_hidden().bg(t.input).child(pf ? image(pf.file).w(size).h(size) : div().size(size)); };
     const cards = all.map(x => {
@@ -1862,16 +2736,18 @@ export default class Grove extends View {
         .child(text(isMoves ? "Animation preview" : "Portrait", 10.5, t.dim)))
       .child(div().flex_1().min_h(0).flex().items_center().justify_center().child(preview ?? text("Nothing to preview.", 11, t.dim)))
       .when(isMoves && dirs.length > 1, e => e.child(h_flex().flex_wrap().justify_center().gap(4)
-        .children(dirs.map(d => this.button(`pet-dir-${d}`, nice(d), (_e, cx) => { this.petDir = d; cx.notify(); }, d === dir)))))
-      .child(isMoves
-        ? this.button("pet-use-move", usingMove ? "✓ Plays when clicked" : `Play when I click ${sp.name}`, (_e, cx) => { setShared(CLICK, usingMove ? null : move.name); cx.notify(); }, usingMove)
-        : this.button("pet-use-face", usingFace ? "✓ Showing beside Grove" : "Show beside Grove", (_e, cx) => { setShared(FACE, face.name); cx.notify(); }, usingFace));
+        .children(dirs.map(d => this.button(`pet-dir-${d}`, nice(d), (_e, cx) => { this.petDir = d; cx.notify(); }, d === dir)))));
     return v_flex().size_full().p(22).gap(14).bg(t.popover).text_color(t.foreground)
       .child(h_flex().flex_none().items_center().gap(12)
-        .child(v_flex().flex_1().gap(2).child(text("Choose your companion", 18).font_semibold())
-          .child(text("Pick who walks along your agents card, then how they move and look.", 11.5, t.dim)))
+        .child(v_flex().flex_1().gap(2).child(text("Team move library", 18).font_semibold())
+          .child(text("Browse sprites and expressions for Grove and its agents.", 11.5, t.dim)))
         .child(sizeToggle)
         .child(this.button("pet-close", "Done", () => closeOverlay(props().overlay), true)))
+      .child(h_flex().flex_none().gap(6).flex_wrap()
+        .child(this.button("pet-random-portrait", "Randomize portrait", (_e, cx) => this.randomizeCompanions([], cx)))
+        .when(roles.length > 0, e => e.child(this.button("pet-random-team", "Randomize team", (_e, cx) => this.randomizeCompanions(roles, cx))))
+        .when(Boolean(selectedRole), e => e.child(this.button("pet-random-role", `Randomize ${nice(selectedRole.pokemon)}`, (_e, cx) => this.randomizeCompanions([selectedRole], cx)))))
+      .when(Boolean(this.randomResult), e => e.child(text(this.randomResult, 11, t.muted)))
       .child(h_flex().id("pet-cards").flex_none().gap(8).pb(4).overflow_x_scroll().children(cards))
       .child(tabs)
       .child(this.tab === "more" ? this.petSearch(cx) : h_flex().flex_1().min_h(0).gap(14)
@@ -1896,9 +2772,26 @@ export default class Grove extends View {
         }, true)));
   }
 
+  terminalHeader() {
+    const t = theme(), address = props().terminal;
+    const chats = live(), chat = chats.find(c => c.address === address);
+    const role = roleHolders(this.data.roles, chats)[address];
+    const account = chat && this.data.accounts?.find(a => a.id === label(chat, "account"));
+    const name = role ? agentTitle(chat, role)
+      : chat ? `${account?.provider === "claude" ? "Claude" : "Codex"} - ${chatTitle(chat)}` : address;
+    return h_flex().h_full().px(9).gap(8).items_center().bg(t.raised).text_color(t.foreground)
+      .child(div().size(6).rounded(3).bg(stateColor(chatState(chat ?? {}))).flex_none())
+      .child(text(name, 11.5).font_semibold().flex_1().truncate().tooltip(name))
+      .child(text(account?.name ?? "", 10, t.dim).flex_none())
+      .child(text(address, 10, t.dim).flex_none());
+  }
+
   render(cx) {
     this.data = shared(DATA) ?? this.data;
+    colorAccounts = this.data?.accounts ?? [];   // reuse this render's snapshot; rereading it per row exceeds the native render budget
     const view = props()?.view ?? "sidebar";
+    if (view === "terminal-header") return this.terminalHeader();
+    if (view === "conversation") return this.conversationView(cx);
     const content = view === "edit" ? this.editor(cx) : view === "menu" ? this.menuView(cx) : view === "pet-library" ? this.petLibrary(cx) : view === "project-pet" ? this.projectPetPicker(cx) : view === "split-bar" ? this.splitBar() : view === "layout-bar" ? this.layoutBar() : view === "split-picker" ? this.splitPicker(cx) : view === "dashboard" ? this.dashboard(cx) : view === "stats" ? this.statsView(cx) : view === "nickname" ? this.nicknameView() : view === "layouts" ? this.layoutsView(cx) : view === "chat-browser" ? this.chatBrowser(cx) : view === "deliverables" ? this.deliverablesView(cx) : view === "images" ? this.imagesView(cx) : this.sidebar(cx);
     return content.id(`grove-${view}`).on_size_change((size, cx) => {
       if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); }

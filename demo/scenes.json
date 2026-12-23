@@ -1,0 +1,47 @@
+{
+  "projects": [
+    {"id": "herdr-workspace", "name": "My workspace", "notes": "Grove's home.", "pokemon": "grovyle"},
+    {"id": "trail-map", "name": "Trail Map", "notes": "Next: offline tiles for the mountain routes.", "pokemon": "bulbasaur"},
+    {"id": "bakery-site", "name": "Bakery Website", "notes": "Next: holiday menu goes live Friday.", "pokemon": "swirlix"},
+    {"id": "weather-bot", "name": "Weather Bot", "notes": "Next: morning summary at 7:00.", "pokemon": "wooloo"}
+  ],
+  "accounts": [
+    {"id": "codex-a", "name": "Codex A", "plan": "Plus", "provider": "codex", "model": "gpt-6.2-sol", "email": "sam@example.com", "used": [28, 41]},
+    {"id": "codex-b", "name": "Codex B", "plan": "Plus", "provider": "codex", "model": "gpt-6.2-sol", "email": "sam.work@example.com", "used": [67, 58]},
+    {"id": "claude-pro", "name": "Claude", "plan": "Pro", "provider": "claude", "model": "sonnet", "email": "sam@example.com", "used": [12, 35]}
+  ],
+  "agents": {
+    "coordinator": {"title": "Plan the holiday menu launch", "account": "codex-a", "state": "working",
+      "lines": ["> Can we launch the holiday menu on Friday?", "", "- Read the project notes and the open list", "+ Designer has the page, Builder has the order form", "- Sending each of them a short brief", ""],
+      "loop": ["- Checking the Builder's report", "- Comparing it with the brief", "+ Order form passes on phone and desktop", "- Asking the Reviewer to look before Friday"]},
+    "dispatcher": {"title": "Split the offline map work", "account": "claude-pro", "state": "idle",
+      "lines": ["> Split offline maps into parts that can run together", "", "+ Tiles: Builder", "+ Download screen: Designer", "+ Airplane-mode check: Tester", "", "Waiting for the next brief."]},
+    "builder": {"title": "Holiday order form", "account": "codex-b", "state": "working",
+      "lines": ["> Add pickup times to the order form", "", "- Found the form in orders/form.js", "+ Added pickup times, closed days are greyed out", "- Running the tests", ""],
+      "loop": ["+ 18 passed", "- Checking the phone layout", "- Checking sold-out items", "+ 21 passed"]},
+    "designer": {"title": "Holiday menu page", "account": "claude-pro", "state": "blocked",
+      "lines": ["> Make the holiday menu page feel warm but easy to read", "", "+ Two versions ready: Candlelight and Snowfall", "", "? Which one should go live on Friday?", "?   1. Candlelight (recommended)", "?   2. Snowfall"]},
+    "reviewer": {"title": "Review: morning summary", "account": "codex-a", "state": "done",
+      "lines": ["> Review the morning summary change", "", "- Read the change and ran it against last week's weather", "+ Approve. Wind speed units are right, and an empty forecast no longer sends a blank message."]},
+    "tester": {"title": "Airplane-mode check", "account": "codex-b", "state": "working",
+      "lines": ["> Check that saved maps open with no signal", "", "- Turned the network off", "+ Lake Loop opens", "+ Ridge Trail opens", ""],
+      "loop": ["- Opening Canyon Rim", "+ Canyon Rim opens", "- Zooming to street level", "- Checking the storage used"]},
+    "deliverables": {"title": "Deliverables list", "account": "codex-a", "state": "idle",
+      "lines": ["> Add the weather bot update", "", "+ Added Morning summary 1.4 as Ready"]},
+    "backlog": {"title": "Ideas and parked work", "account": "codex-b", "state": "idle",
+      "lines": ["> Park the loyalty card idea", "", "+ Added to Bakery Website, after the holidays"]}
+  },
+  "deliverables": [
+    {"title": "Morning summary 1.4", "project": "Weather Bot", "kind": "package", "status": "ready", "note": "Sends at 7:00. Skips days with no forecast. Approved by the Reviewer.", "days": 0},
+    {"title": "Holiday menu: two designs", "project": "Bakery Website", "kind": "report", "status": "ready", "note": "Pictures of Candlelight and Snowfall on phone and desktop. Pick one.", "days": 0},
+    {"title": "Offline maps, first three trails", "project": "Trail Map", "kind": "package", "status": "live", "note": "Lake Loop, Ridge Trail and Canyon Rim open with no signal.", "days": 2},
+    {"title": "Order form with pickup times", "project": "Bakery Website", "kind": "deploy", "status": "live", "note": "Closed days are greyed out.", "days": 3},
+    {"title": "Trail photos, smaller files", "project": "Trail Map", "kind": "files", "status": "done", "note": "Pages load twice as fast on a phone.", "days": 6}
+  ],
+  "chat": [
+    ["user", "Can we launch the holiday menu on Friday?"],
+    ["assistant", "Yes, if the design is picked by Wednesday. Here is where it stands:\n\n| Part | Who | Status |\n|---|---|---|\n| Menu page | Designer | Needs your pick |\n| Order form | Builder | Passing tests |\n| Final check | Reviewer | Next |"],
+    ["user", "Great. What do you need from me?"],
+    ["assistant", "One decision: **Candlelight** or **Snowfall**. I recommend Candlelight because the prices are easier to read on a phone.\n\nEverything else is moving."]
+  ]
+}

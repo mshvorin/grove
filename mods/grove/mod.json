@@ -43,6 +43,16 @@
       "title": "Grove: deliverables",
       "command": "grove.deliverables",
       "words": "deliverables finished packages builds ready deploy files handoff"
+    },
+    {
+      "title": "Grove: share my team",
+      "command": "grove.share-team",
+      "words": "share export team roles send friend"
+    },
+    {
+      "title": "Grove: import a team",
+      "command": "grove.import-team",
+      "words": "import team roles add share file"
     }
   ]
 }

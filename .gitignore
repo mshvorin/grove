@@ -2,6 +2,7 @@ data/
 backup/
 out/
 dist/
+/grove/
+mascot/
 __pycache__/
 config.json
-mascot/

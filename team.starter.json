@@ -1,0 +1,21 @@
+{
+  "format": "grove-team-1",
+  "roles": [
+    {"id": "coordinator", "title": "Lead", "pokemon": "treecko", "kind": "coordinator",
+     "responsibilities": ["Talks with you and turns a request into a clear brief", "Sends the brief to the role that owns the work", "Checks the result and reports back"]},
+    {"id": "dispatcher", "title": "Dispatcher", "pokemon": "metagross", "kind": "dispatcher",
+     "responsibilities": ["Splits bigger jobs between roles", "Starts temporary helpers when a job needs them", "Checks that every part arrived"]},
+    {"id": "builder", "title": "Builder", "pokemon": "bulbasaur", "kind": "chat",
+     "responsibilities": ["Writes and fixes code", "Runs the tests and reports what changed"]},
+    {"id": "designer", "title": "Designer", "pokemon": "smeargle", "kind": "chat",
+     "responsibilities": ["Looks after how pages look and read", "Compares before and after pictures"]},
+    {"id": "reviewer", "title": "Reviewer", "pokemon": "noctowl", "kind": "reviewer",
+     "responsibilities": ["Reviews finished changes it did not write", "Approves them or sends back what to fix"]},
+    {"id": "tester", "title": "Tester", "pokemon": "golett", "kind": "tester",
+     "responsibilities": ["Runs checks and reports what passed and failed"]},
+    {"id": "deliverables", "title": "Deliverables", "pokemon": "delibird", "kind": "deliverables",
+     "responsibilities": ["Keeps the list of finished work", "Marks each item Ready, Live or Done"]},
+    {"id": "backlog", "title": "Backlog", "pokemon": "xatu", "kind": "backlog",
+     "responsibilities": ["Keeps one list of ideas and parked work", "Never starts work itself"]}
+  ]
+}
